@@ -13,32 +13,44 @@ For a simple single-GPU/CPU sampling script, see sample.py.
 """
 import torch
 import torch.distributed as dist
-from models.sit import SiT_models
+from models.sit import SiT_models, InLSiT, InLSampler
 from diffusers.models import AutoencoderKL
 from tqdm import tqdm
 import os
+import hashlib
 from PIL import Image
 import numpy as np
 import math
 import argparse
-from samplers import euler_sampler, euler_maruyama_sampler
+from samplers import euler_sampler, euler_maruyama_sampler, ab2_sampler
 from utils import load_legacy_checkpoints, download_model
 
 def create_npz_from_sample_folder(sample_dir, num=50_000):
     """
     Builds a single .npz file from a folder of .png samples.
     """
-    samples = []
-    for i in tqdm(range(num), desc="Building .npz file from samples"):
-        sample_pil = Image.open(f"{sample_dir}/{i:06d}.png")
-        sample_np = np.asarray(sample_pil).astype(np.uint8)
-        samples.append(sample_np)
-    samples = np.stack(samples)
-    assert samples.shape == (num, samples.shape[1], samples.shape[2], 3)
+    first = np.asarray(Image.open(f"{sample_dir}/{0:06d}.png"), dtype=np.uint8)
+    samples = np.empty((num, first.shape[0], first.shape[1], 3), dtype=np.uint8)
+    samples[0] = first
+    for i in tqdm(range(1, num), desc="Building .npz file from samples"):
+        samples[i] = np.asarray(Image.open(f"{sample_dir}/{i:06d}.png"), dtype=np.uint8)
     npz_path = f"{sample_dir}.npz"
-    np.savez(npz_path, arr_0=samples)
+    tmp_path = f"{sample_dir}.tmp.npz"
+    np.savez(tmp_path, arr_0=samples)
+    os.replace(tmp_path, npz_path)
     print(f"Saved .npz file to {npz_path} [shape={samples.shape}].")
     return npz_path
+
+
+def _load_trusted_checkpoint(path):
+    """Load a trusted REPA checkpoint safely across PyTorch versions (supports legacy Namespace args)."""
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        if hasattr(torch.serialization, "safe_globals"):
+            with torch.serialization.safe_globals([argparse.Namespace]):
+                return torch.load(path, map_location="cpu", weights_only=True)
+        return torch.load(path, map_location="cpu", weights_only=False)
 
 
 def main(args):
@@ -47,6 +59,8 @@ def main(args):
     """
     torch.backends.cuda.matmul.allow_tf32 = args.tf32  # True: fast but may lead to some small numerical differences
     assert torch.cuda.is_available(), "Sampling with DDP requires at least one GPU. sample.py supports CPU-only usage"
+    if args.per_proc_batch_size <= 0 or args.num_fid_samples <= 0:
+        raise ValueError("--per-proc-batch-size and --num-fid-samples must be positive integers.")
     torch.set_grad_enabled(False)
 
     # Setup DDP:cd
@@ -59,13 +73,21 @@ def main(args):
     print(f"Starting rank={rank}, seed={seed}, world_size={dist.get_world_size()}.")
 
     # Load model:
+    if args.mode is None:
+        args.mode = "sde" if args.inl_ckpt is not None else "ode"
+    if args.num_steps is None:
+        args.num_steps = 250 if args.inl_ckpt is not None else 50
+    min_steps = 2 if args.mode == "sde" else 1
+    if args.num_steps < min_steps:
+        raise ValueError(f"mode={args.mode} requires --num-steps >= {min_steps}.")
     block_kwargs = {"fused_attn": args.fused_attn, "qk_norm": args.qk_norm}
     latent_size = args.resolution // 8
+    z_dims = [] if args.inl_ckpt is not None else [int(z_dim) for z_dim in args.projector_embed_dims.split(',')]
     model = SiT_models[args.model](
         input_size=latent_size,
         num_classes=args.num_classes,
         use_cfg = True,
-        z_dims = [int(z_dim) for z_dim in args.projector_embed_dims.split(',')],
+        z_dims = z_dims,
         encoder_depth=args.encoder_depth,
         **block_kwargs,
     ).to(device)
@@ -74,26 +96,70 @@ def main(args):
     if ckpt_path is None:
         args.ckpt = 'SiT-XL-2-256x256.pt'
         assert args.model == 'SiT-XL/2'
-        assert len(args.projector_embed_dims.split(',')) == 1
-        assert int(args.projector_embed_dims.split(',')[0]) == 768
-        state_dict = download_model('last.pt')
+        if args.inl_ckpt is None:
+            assert len(args.projector_embed_dims.split(',')) == 1
+            assert int(args.projector_embed_dims.split(',')[0]) == 768
+        if rank == 0:
+            state_dict = download_model('last.pt')
+        dist.barrier()
+        if rank != 0:
+            state_dict = download_model('last.pt')
     else:
-        state_dict = torch.load(ckpt_path, map_location=f'cuda:{device}')['ema']
+        raw_ckpt = _load_trusted_checkpoint(ckpt_path)
+        state_dict = raw_ckpt["ema"] if (isinstance(raw_ckpt, dict) and "ema" in raw_ckpt) else raw_ckpt
     if args.legacy:
         state_dict = load_legacy_checkpoints(
             state_dict=state_dict, encoder_depth=args.encoder_depth
             )
-    model.load_state_dict(state_dict)
+    if args.inl_ckpt is not None:
+        if args.cfg_scale != 1.0:
+            raise ValueError("InL eliminates CFG; pass --cfg-scale 1.0.")
+        if args.heun:
+            raise ValueError("InL cross-step reuse requires 1-NFE/step monotonic sampling (--no-heun).")
+        state_dict = {k: v for k, v in state_dict.items() if not k.startswith("projectors.")}
+    model.load_state_dict(state_dict, strict=True)
+    if args.inl_ckpt is not None:
+        model = InLSiT.from_checkpoint(
+            model, args.inl_ckpt,
+            expected_model=args.model, expected_image_size=args.resolution,
+            expected_path_type=args.path_type, s_d=args.inl_s_d,
+        ).to(device)
     model.eval()  # important!
-    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
+    folded_weights = None
+    if args.inl_ckpt is not None and args.inl_alpha != 0.0:
+        if args.mode == "sde":
+            schedule_ts = torch.linspace(1.0, 0.04, args.num_steps, dtype=torch.float64)
+        else:
+            schedule_ts = torch.linspace(1.0, 0.0, args.num_steps + 1, dtype=torch.float64)[:-1]
+        folded_weights = model.fold_schedule(schedule_ts, alpha=args.inl_alpha)
+    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device).eval()
+    # Reseed after model/adapter/VAE init so ablations (e.g. s_d=0 vs s_d=1) share identical RNG streams
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
     assert args.cfg_scale >= 1.0, "In almost all cases, cfg_scale be >= 1.0"
-    using_cfg = args.cfg_scale > 1.0
+    using_cfg = (args.cfg_scale > 1.0) and (args.inl_ckpt is None)
 
     # Create folder to save samples:
     model_string_name = args.model.replace("/", "-")
-    ckpt_string_name = os.path.basename(args.ckpt).replace(".pt", "") if args.ckpt else "pretrained"
-    folder_name = f"{model_string_name}-{ckpt_string_name}-size-{args.resolution}-vae-{args.vae}-" \
-                  f"cfg-{args.cfg_scale}-seed-{args.global_seed}-{args.mode}"
+    if args.inl_ckpt is not None:
+        p_abs = os.path.abspath(args.inl_ckpt)
+        base_id = os.path.abspath(args.ckpt) if args.ckpt else "default"
+        run_sig = (
+            f"{p_abs}|{base_id}|{args.per_proc_batch_size}|{args.tf32}|"
+            f"{args.encoder_depth}|{args.fused_attn}|{args.qk_norm}|{args.legacy}"
+        )
+        run_id = hashlib.sha1(run_sig.encode("utf-8")).hexdigest()[:12]
+        prec = "bf16" if args.bf16 else "fp32"
+        folder_name = (
+            f"{model_string_name}-inl-{run_id}-size-{args.resolution}-vae-{args.vae}-"
+            f"a{args.inl_alpha}-sd{args.inl_s_d}-{args.mode}-{args.path_type}-"
+            f"steps-{args.num_steps}-{prec}-n{args.num_fid_samples}-bs{args.per_proc_batch_size}-"
+            f"seed-{args.global_seed}"
+        )
+    else:
+        ckpt_string_name = os.path.basename(args.ckpt).replace(".pt", "") if args.ckpt else "pretrained"
+        folder_name = f"{model_string_name}-{ckpt_string_name}-size-{args.resolution}-vae-{args.vae}-" \
+                      f"cfg-{args.cfg_scale}-seed-{args.global_seed}-{args.mode}"
     sample_folder_dir = f"{args.sample_dir}/{folder_name}"
     if rank == 0:
         os.makedirs(sample_folder_dir, exist_ok=True)
@@ -122,11 +188,18 @@ def main(args):
         y = torch.randint(0, args.num_classes, (n,), device=device)
 
         # Sample images:
+        sample_model = (
+            InLSampler(
+                model, alpha=args.inl_alpha, s_d=args.inl_s_d,
+                use_bf16=args.bf16, folded_weights=folded_weights,
+            )
+            if args.inl_ckpt is not None else model
+        )
         sampling_kwargs = dict(
-            model=model, 
+            model=sample_model,
             latents=z,
             y=y,
-            num_steps=args.num_steps, 
+            num_steps=args.num_steps,
             heun=args.heun,
             cfg_scale=args.cfg_scale,
             guidance_low=args.guidance_low,
@@ -138,6 +211,8 @@ def main(args):
                 samples = euler_maruyama_sampler(**sampling_kwargs).to(torch.float32)
             elif args.mode == "ode":
                 samples = euler_sampler(**sampling_kwargs).to(torch.float32)
+            elif args.mode == "ab2":
+                samples = ab2_sampler(**sampling_kwargs).to(torch.float32)
             else:
                 raise NotImplementedError()
 
@@ -162,7 +237,12 @@ def main(args):
     # Make sure all processes have finished saving their samples before attempting to convert to .npz
     dist.barrier()
     if rank == 0:
-        create_npz_from_sample_folder(sample_folder_dir, args.num_fid_samples)
+        npz_path = create_npz_from_sample_folder(sample_folder_dir, args.num_fid_samples)
+        if args.npz_manifest is not None:
+            tmp_m = f"{args.npz_manifest}.tmp"
+            with open(tmp_m, "w", encoding="utf-8") as f:
+                f.write(os.path.abspath(npz_path) + "\n")
+            os.replace(tmp_m, args.npz_manifest)
         print("Done.")
     dist.barrier()
     dist.destroy_process_group()
@@ -197,17 +277,27 @@ if __name__ == "__main__":
     parser.add_argument("--num-fid-samples", type=int, default=50_000)
 
     # sampling related hyperparameters
-    parser.add_argument("--mode", type=str, default="ode")
+    parser.add_argument("--mode", type=str, choices=["sde", "ode", "ab2"], default=None,
+                        help="Sampling mode (default: sde with --inl-ckpt, ode otherwise).")
     parser.add_argument("--cfg-scale",  type=float, default=1.5)
     parser.add_argument("--projector-embed-dims", type=str, default="768,1024")
     parser.add_argument("--path-type", type=str, default="linear", choices=["linear", "cosine"])
-    parser.add_argument("--num-steps", type=int, default=50)
+    parser.add_argument("--num-steps", type=int, default=None,
+                        help="Number of sampling steps (default: 250 with --inl-ckpt, 50 otherwise).")
     parser.add_argument("--heun", action=argparse.BooleanOptionalAction, default=False) # only for ode
     parser.add_argument("--guidance-low", type=float, default=0.)
     parser.add_argument("--guidance-high", type=float, default=1.)
 
     # will be deprecated
     parser.add_argument("--legacy", action=argparse.BooleanOptionalAction, default=False) # only for ode
+    parser.add_argument("--inl-ckpt", type=str, default=None,
+                        help="Path to an InL checkpoint (loads W(t) onto frozen backbone; omits temporary shortcuts).")
+    parser.add_argument("--inl-alpha", type=float, default=0.90,
+                        help="InL inference scale alpha (default: 0.90 for REPA-SiT-XL/2).")
+    parser.add_argument("--inl-s-d", type=float, default=0.0,
+                        help="Temporary shortcut scale s_D at inference (default: 0.0, omitted).")
+    parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=False, help="Run InL forward in bfloat16.")
+    parser.add_argument("--npz-manifest", type=str, default=None, help="Optional file path to record the generated .npz path.")
 
 
     args = parser.parse_args()

@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Environments & secrets
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Training outputs, checkpoints, logs, and generated samples
+results/
+exps/
+samples/
+logs/
+wandb/
+pretrained_models/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npz
+*.log
+classify_image_graph_def.pb
+/DiT/sample.png
+/SiT/sample.png
+/FLUX2/sample.png
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

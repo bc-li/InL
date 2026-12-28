@@ -8,11 +8,23 @@
 Functions for downloading pre-trained DiT models
 """
 from torchvision.datasets.utils import download_url
+import argparse
 import torch
 import os
 
 
 pretrained_models = {'DiT-XL-2-512x512.pt', 'DiT-XL-2-256x256.pt'}
+
+
+def load_checkpoint(path):
+    """Load a trusted DiT checkpoint safely across PyTorch versions (supports legacy Namespace args)."""
+    try:
+        return torch.load(path, map_location=lambda storage, loc: storage, weights_only=True)
+    except Exception:
+        if hasattr(torch.serialization, "safe_globals"):
+            with torch.serialization.safe_globals([argparse.Namespace]):
+                return torch.load(path, map_location=lambda storage, loc: storage, weights_only=True)
+        return torch.load(path, map_location=lambda storage, loc: storage, weights_only=False)
 
 
 def find_model(model_name):
@@ -23,7 +35,7 @@ def find_model(model_name):
         return download_model(model_name)
     else:  # Load a custom DiT checkpoint:
         assert os.path.isfile(model_name), f'Could not find DiT checkpoint at {model_name}'
-        checkpoint = torch.load(model_name, map_location=lambda storage, loc: storage)
+        checkpoint = load_checkpoint(model_name)
         if "ema" in checkpoint:  # supports checkpoints from train.py
             checkpoint = checkpoint["ema"]
         return checkpoint
@@ -39,7 +51,7 @@ def download_model(model_name):
         os.makedirs('pretrained_models', exist_ok=True)
         web_path = f'https://dl.fbaipublicfiles.com/DiT/models/{model_name}'
         download_url(web_path, 'pretrained_models')
-    model = torch.load(local_path, map_location=lambda storage, loc: storage)
+    model = load_checkpoint(local_path)
     return model
 
 

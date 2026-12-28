@@ -1,0 +1,682 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InL — Eliminating Classifier-Free Guidance in Diffusion Transformers with One Linear Layer</title>
+  <meta name="description" content="Bocheng Li and Linli Xu show how one input linear layer feeds normalized deep features in a frozen Diffusion Transformer to eliminate Classifier-Free Guidance.">
+  <meta name="citation_title" content="Eliminating Classifier-Free Guidance in Diffusion Transformers with One Linear Layer">
+  <meta name="citation_author" content="Li, Bocheng">
+  <meta name="citation_author" content="Xu, Linli">
+  <meta name="citation_publication_date" content="2026">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="styles.css?v=20261228v8">
+  <script defer src="app.js?v=20261228v8"></script>
+</head>
+<body>
+  <header>
+    <h1>Eliminating <span>Classifier-Free</span> Guidance in<br> Diffusion <span>Transformers with</span> <span>One Linear Layer</span></h1>
+    <p class="authors">
+      <span>Bocheng Li<sup>1,2</sup></span>
+      <span>Linli Xu<sup>1,2,*</sup></span>
+    </p>
+    <p class="affiliations">
+      <span><sup>1</sup>University of Science and Technology of China</span>
+      <span><sup>2</sup>State Key Laboratory of Cognitive Intelligence</span>
+    </p>
+    <p class="correspondence"><sup>*</sup>Corresponding author</p>
+    <div class="resources">
+      <a href="#abstract" title="arXiv preprint forthcoming">Paper</a>
+      <a href="https://github.com/bc-li/InL">Code</a>
+      <a href="#bibtex">BibTeX</a>
+    </div>
+  </header>
+
+  <main>
+    <figure id="hero-cases">
+      <div class="hero-grid">
+        <div class="hero-panel viewer" id="coco-curtain">
+          <div class="hero-head">
+            <span class="hero-title">FLUX.2-klein-base-4B</span>
+            <span class="hero-meta">512×512, 32 NFE</span>
+          </div>
+          <div class="curtain">
+            <img width="512" height="512" fetchpriority="high" src="assets/tiles/coco_0_inl.webp" alt="Cupcake, InL">
+            <img width="512" height="512" fetchpriority="high" src="assets/tiles/coco_0_unguided.webp" alt="Cupcake, unguided">
+            <span aria-hidden="true">↔</span>
+            <input type="range" min="0" max="100" value="50" aria-label="Show more of the unguided sample">
+          </div>
+          <div class="sides"><span>Unguided (32 NFE)</span><span class="inl-side">InL (32 NFE)</span></div>
+          <div class="thumbs" id="coco-thumbs" role="group" aria-label="Select text-to-image example"></div>
+          <p id="prompt" class="hero-caption" aria-live="polite"></p>
+        </div>
+
+        <div class="hero-panel viewer" id="class-curtain">
+          <div class="hero-head">
+            <span class="hero-title">SiT-XL/2 (ImageNet-256)</span>
+            <span class="hero-meta">256×256, 64 NFE</span>
+          </div>
+          <div class="curtain">
+            <img width="256" height="256" fetchpriority="high" src="assets/tiles/sc_toucan_inl.webp" alt="Toucan, InL">
+            <img width="256" height="256" fetchpriority="high" src="assets/tiles/sc_toucan_unguided.webp" alt="Toucan, unguided">
+            <span aria-hidden="true">↔</span>
+            <input type="range" min="0" max="100" value="50" aria-label="Show more of the unguided sample">
+          </div>
+          <div class="sides"><span>Unguided (64 NFE)</span><span class="inl-side">InL (64 NFE)</span></div>
+          <div class="thumbs" id="class-thumbs" role="group" aria-label="Select ImageNet class"></div>
+          <p id="class-caption" class="hero-caption" aria-live="polite"></p>
+        </div>
+      </div>
+      <figcaption><strong>Same-seed generation without Classifier-Free Guidance.</strong> Drag either divider or click a thumbnail below each image to compare unguided sampling with InL. Left: zero-shot text-to-image generation on frozen FLUX.2-klein-base-4B (512×512, 32 NFE). Right: class-conditional generation on frozen SiT-XL/2 (ImageNet-256, 64 AB2 steps).</figcaption>
+    </figure>
+
+    <section id="abstract">
+      <h2>Abstract</h2>
+      <p>Classifier-Free Guidance (CFG) is standard in Diffusion Transformers, yet running conditional and unconditional passes doubles compute.
+      Prior alternatives rely on guided teachers, modified losses, or multi-block adapters.
+      We show that one linear layer can eliminate CFG on a frozen backbone under its original denoising mean squared error (MSE) loss.
+      Even when unguided samples appear blurry, pre-trained models encode semantic features in deep blocks.
+      One input linear layer (InL) feeds normalized deep features into the first block so every self-attention block uses global semantics.
+      Training InL directly with MSE stalls near the conditional mean, so we pair it with two temporary upper-half shortcuts during training and discard them at inference.
+      Deep features vary little across steps, so caching previous-step features runs <math><mi>N</mi></math>-step sampling in <math><mi>N</mi></math> function evaluations (NFE) at half the compute of CFG.
+      Across five ImageNet-256 models (130M–675M), InL scales with capacity, surpasses 500-NFE CFG in 250 NFE on DiT-XL/2 (1.76 FID) and SiT-XL/2 (1.90 FID), and reaches 1.32 FID on REPA-SiT-XL/2.
+      It lowers zero-shot MS-COCO FID from 23.20 to 18.16 on FLUX.2-klein-base-4B without guidance and applies even when pre-training uses no label dropout.
+      These results suggest that pre-trained Diffusion Transformers already compute the semantic features needed to replace CFG, and one linear layer suffices to use them.</p>
+    </section>
+
+    <figure id="scaling">
+      <div class="plot">
+        <svg id="teaser" viewBox="0 0 640 474" tabindex="0" role="img" aria-label="FID-50K versus parameters. Use the arrow keys to inspect each backbone. All measurements appear in Table 1."></svg>
+        <label class="check"><input type="checkbox" id="show-cfg">Show CFG reference</label>
+      </div>
+      <figcaption><strong>Figure 1. ImageNet-256 generation without guidance.</strong> Adding one input linear layer (InL) to a frozen Diffusion Transformer lowers unguided FID across model sizes, scales with model capacity, and reaches 1.32 FID on REPA-SiT-XL/2 in 2 post-training epochs.</figcaption>
+    </figure>
+
+    <section id="method">
+      <h2>Method</h2>
+      <figure id="method-figure">
+        <svg id="architecture" viewBox="0 0 1080 267" aria-labelledby="method-title method-desc" role="img">
+          <title id="method-title">Direct MSE, post-training with temporary shortcuts, and inference</title>
+          <desc id="method-desc">The feature pass supplies normalized deep features to the input layer and two temporary shortcuts. The shortcuts oppose the input update. At inference only the input layer remains.</desc>
+          <defs>
+            <marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="5.5" markerHeight="5.8" refX="3.75" refY="2.9" orient="auto">
+              <path d="M0 0 5.5 2.9 0 5.8Z" fill="#282430"/>
+            </marker>
+            <g id="sum" stroke="#282430" stroke-width="1.6">
+              <circle r="8.35" fill="white"/>
+              <path d="M-4.9 0H4.9M0-4.9V4.9" stroke-linecap="round"/>
+            </g>
+            <g id="patches">
+              <image href="assets/tiles/cat_patch_0.webp" x="-65.3" width="30.3" height="30.3"/>
+              <image href="assets/tiles/cat_patch_1.webp" x="-32.05" width="30.3" height="30.3"/>
+              <image href="assets/tiles/cat_patch_2.webp" x="1.2" width="30.3" height="30.3"/>
+              <image href="assets/tiles/cat_patch_3.webp" x="34.45" width="30.3" height="30.3"/>
+            </g>
+            <g id="bars" fill="#2CA8A4">
+              <rect x="-43.25" width="6.5" height="21.2" rx="1.15"/>
+              <rect x="-35.25" width="6.5" height="21.2" rx="1.15"/>
+              <rect x="-27.25" width="6.5" height="21.2" rx="1.15"/>
+              <rect x="-19.25" width="6.5" height="21.2" rx="1.15"/>
+              <rect x="-11.25" width="6.5" height="21.2" rx="1.15"/>
+              <rect x="-3.25" width="6.5" height="21.2" rx="1.15"/>
+              <rect x="4.75" width="6.5" height="21.2" rx="1.15"/>
+              <rect x="12.75" width="6.5" height="21.2" rx="1.15"/>
+              <rect x="20.75" width="6.5" height="21.2" rx="1.15"/>
+              <rect x="28.75" width="6.5" height="21.2" rx="1.15"/>
+              <rect x="36.75" width="6.5" height="21.2" rx="1.15"/>
+            </g>
+            <g id="h-bar">
+              <text class="variable" y="0" textLength="9.5" lengthAdjust="spacingAndGlyphs">h</text>
+              <line x1="-3.3" x2="3.3" y1="-15.4" y2="-15.4" stroke="#282430" stroke-width="1.1"/>
+            </g>
+            <g id="input-layer">
+              <rect x="-43.25" y="-13.2" width="86.5" height="26.4" rx="4" fill="#F08898"/>
+              <text x="-1.1" y="4.5" class="variable" textLength="35.5" lengthAdjust="spacingAndGlyphs">W<tspan font-style="normal">(</tspan>t<tspan font-style="normal">)</tspan></text>
+            </g>
+            <g id="loss">
+              <rect x="-40.5" y="-11.55" width="81" height="23.1" rx="4" fill="#FFFFFF" stroke="#282430" stroke-width="1.25"/>
+              <text y="5.75" textLength="66.5" lengthAdjust="spacingAndGlyphs">MSE loss</text>
+            </g>
+            <g id="frozen">
+              <rect x="-65.6" y="-11.6" width="131.2" height="23.2" rx="4" fill="#E8E4F4"/>
+              <text y="5.75" textLength="101" lengthAdjust="spacingAndGlyphs">Frozen Blocks</text>
+            </g>
+            <g id="feature-block">
+              <rect x="-65.5" y="-11.55" width="131" height="23.1" rx="4" fill="#F4F2FA" stroke="#8C84A8" stroke-width="1.2"/>
+              <text y="5.75" textLength="101" lengthAdjust="spacingAndGlyphs">Frozen Blocks</text>
+            </g>
+            <g id="denoiser">
+              <text class="pass" y="16.5" textLength="112" lengthAdjust="spacingAndGlyphs">Denoising pass</text>
+              <use href="#frozen" y="37.75"/>
+              <use href="#frozen" y="98.4"/>
+              <use href="#frozen" y="159.1"/>
+              <use href="#sum" y="189"/>
+              <path class="wire" d="M0 178.1V174.35"/>
+              <path class="wire" d="M0 205.4V201.75"/>
+              <use href="#patches" y="207.1"/>
+            </g>
+            <g id="through">
+              <path class="wire" d="M0 145.1V113.95"/>
+              <path class="wire" d="M0 84.5V53.15"/>
+            </g>
+            <g id="shortcut">
+              <rect x="-33.4" y="-11.75" width="66.8" height="23.5" rx="4" stroke-dasharray="4.7 3.1" stroke-width="1.15"/>
+            </g>
+            <g id="blocked">
+              <path d="M-12 0H12" stroke="#CCCACF" stroke-width="1.5" stroke-linecap="round"/>
+              <path d="M8-2.4 13 0 8 2.4Z" fill="#CCCACF"/>
+              <path d="M-6-6 6 6M-6 6 6-6" stroke="#AC3448" stroke-width="2.25" stroke-linecap="round"/>
+            </g>
+          </defs>
+
+          <g id="panel-a" data-panel="a">
+            <rect width="268" height="267" fill="transparent"/>
+            <text x="29.5" y="16.5" class="variable">v</text>
+            <path d="M26.8 5.9 29.8 3.3 32.6 5.9" fill="none" stroke="#282430" stroke-width="1.1"/>
+            <text x="46" y="17.4" font-size="23" textLength="13.5" lengthAdjust="spacingAndGlyphs">≈</text>
+            <text x="68" y="16.5" class="variable">μ<tspan dy="3.5" font-size="13">c</tspan></text>
+            <use href="#loss" x="52.25" y="37.75"/>
+            <path class="wire" d="M113 37.75H97.05"/>
+            <use href="#h-bar" x="52.25" y="80.5"/>
+            <use href="#bars" x="52.25" y="87.8"/>
+            <path class="wire" d="M52.25 111.3V141.95"/>
+            <path class="wire" d="M52.25 174.6V181A8 8 0 0 0 60.25 189H168.05"/>
+            <use href="#through" x="181.2"/>
+            <use href="#input-layer" x="52.25" y="159.1"/>
+            <use href="#denoiser" x="181.2"/>
+            <g class="signals">
+              <path id="route-direct" d="M52.25 109V181A8 8 0 0 0 60.25 189H181.2V37.75H93"/>
+              <circle r="3.7" fill="#2CA8A4"/>
+            </g>
+            <text class="panel-title" x="127.6" y="255"><tspan font-weight="bold">(a)</tspan> Direct MSE</text>
+          </g>
+
+          <g id="panel-b" data-panel="b">
+            <rect x="268" width="495" height="267" fill="transparent"/>
+            <text class="pass" x="360.3" y="16.5" textLength="92" lengthAdjust="spacingAndGlyphs">Feature pass</text>
+            <path class="wire" d="M360.3 205.3V174.75"/>
+            <path class="wire" d="M360.3 144.5V114.25"/>
+            <path class="wire" d="M360.3 84V53.55"/>
+            <text class="variable" x="341" y="73">h<tspan dy="3" font-size="14">ℓ</tspan></text>
+            <path class="wire" d="M428.8 37.75H489.75A8 8 0 0 1 497.75 45.75V53.75"/>
+            <path class="wire" d="M497.75 81.3V141.95"/>
+            <path class="wire" d="M497.75 174.6V181A8 8 0 0 0 505.75 189H660.25"/>
+            <use href="#h-bar" x="482" y="106"/>
+            <circle cx="497.75" cy="128.75" r="3.35"/>
+            <path class="wire" d="M497.75 128.75H564.25"/>
+            <path class="wire" d="M543.3 68.1H564.25"/>
+            <path class="wire" d="M638.2 128.75H660.25"/>
+            <path class="wire" d="M638.2 68.1H660.25"/>
+            <path class="wire" d="M673.4 146V141.75"/>
+            <path class="wire" d="M673.4 117.8V113.55"/>
+            <path class="wire" d="M673.4 85.5V81.25"/>
+            <path class="wire" d="M673.4 57V53.05"/>
+            <path class="wire" d="M605.4 37.75H593.75"/>
+            <use href="#patches" x="360.3" y="207.1"/>
+            <use href="#feature-block" x="360.3" y="159.1"/>
+            <use href="#feature-block" x="360.3" y="98.4"/>
+            <rect x="294.8" y="26.2" width="131" height="23.1" rx="4" fill="#FFFFFF" stroke="#282430" stroke-width="1.25"/>
+            <text x="360.3" y="43.5" textLength="91" lengthAdjust="spacingAndGlyphs">Detach + LN</text>
+            <use href="#bars" x="497.75" y="57.5"/>
+            <use href="#input-layer" x="497.75" y="159.1"/>
+            <g fill="#DCCCF4" stroke="#8464B8">
+              <use href="#shortcut" x="602.25" y="68.1"/>
+              <use href="#shortcut" x="602.25" y="128.75"/>
+            </g>
+            <text class="variable" x="602.25" y="73.1">D<tspan class="index" dy="3.2">2</tspan></text>
+            <text class="variable" x="602.25" y="133.6">D<tspan class="index" dy="3.2">1</tspan></text>
+            <use href="#loss" x="548.9" y="37.75"/>
+            <use href="#sum" x="673.4" y="68.1"/>
+            <use href="#sum" x="673.4" y="128.75"/>
+            <use href="#denoiser" x="673.4"/>
+            <g class="signals">
+              <path id="route-feature" d="M360.3 207V37.75H489.75A8 8 0 0 1 497.75 45.75V68.1"/>
+              <circle r="3.8" fill="#2CA8A4"/>
+              <path id="route-w" d="M497.75 68.1V181A8 8 0 0 0 505.75 189H673.4V37.75H590"/>
+              <circle r="4" fill="#D85464"/>
+              <path id="route-d1" d="M497.75 68.1V128.75H673.4V37.75H590"/>
+              <circle r="3.7" fill="#8464B8"/>
+              <path id="route-d2" d="M497.75 68.1H673.4V37.75H590"/>
+              <circle r="3.7" fill="#8464B8"/>
+            </g>
+            <text class="panel-title" x="516.5" y="255"><tspan font-weight="bold">(b)</tspan> Post-training</text>
+          </g>
+
+          <g id="panel-c" data-panel="c">
+            <rect x="763" width="317" height="267" fill="transparent"/>
+            <text x="810.5" y="43.5" textLength="52.5" lengthAdjust="spacingAndGlyphs">Cached</text>
+            <use href="#h-bar" x="845.7" y="43.5"/>
+            <text x="863.25" y="46.6" font-size="13.5" textLength="21.5" lengthAdjust="spacingAndGlyphs"><tspan font-style="italic">k</tspan>−1</text>
+            <use href="#bars" x="830" y="57.5"/>
+            <path class="wire" d="M830 81.3V141.95"/>
+            <path class="wire" d="M830 174.6V181A8 8 0 0 0 838 189H992.35"/>
+            <text id="alpha-readout" x="912.5" y="181.5" font-size="19">× <tspan font-style="italic">α</tspan><tspan id="alpha-value"></tspan></text>
+            <g fill="#F0ECF8" stroke="#C8BCE2">
+              <use href="#shortcut" x="934.5" y="68.1"/>
+              <use href="#shortcut" x="934.5" y="128.75"/>
+            </g>
+            <text class="variable" x="934.5" y="73.1" fill="#968FA8">D<tspan class="index" dy="3.2">2</tspan></text>
+            <text class="variable" x="934.5" y="133.6" fill="#968FA8">D<tspan class="index" dy="3.2">1</tspan></text>
+            <use href="#blocked" x="982.2" y="68.1"/>
+            <use href="#blocked" x="982.2" y="128.75"/>
+            <use href="#through" x="1005.5"/>
+            <use href="#input-layer" x="830" y="159.1"/>
+            <use href="#denoiser" x="1005.5"/>
+            <g class="signals">
+              <path id="route-inference" d="M830 78.7V181A8 8 0 0 0 838 189H1005.5V27"/>
+              <circle r="4" fill="#2CA8A4"/>
+            </g>
+            <text class="panel-title" x="928.8" y="255"><tspan font-weight="bold">(c)</tspan> Inference</text>
+          </g>
+        </svg>
+        <div class="choices" id="panel-controls" role="group" aria-label="Highlight a panel in Figure 2">
+          <button data-view="all" aria-pressed="true">All</button>
+          <button data-view="a" aria-pressed="false">(a) Direct MSE</button>
+          <button data-view="b" aria-pressed="false">(b) Post-training</button>
+          <button data-view="c" aria-pressed="false">(c) Inference</button>
+          <button id="play" aria-label="Pause signal animation">Pause</button>
+        </div>
+        <svg id="panel-detail" aria-hidden="true" hidden><use/></svg>
+        <figcaption><strong>Figure 2. Post-training and inference.</strong> Direct MSE keeps the prediction
+          <math><mover accent="true"><mi>v</mi><mo>^</mo></mover></math> near the conditional mean
+          <math><msub><mi>μ</mi><mi>c</mi></msub></math>.
+          During post-training, the input layer <math><mi>W</mi><mo>(</mo><mi>t</mi><mo>)</mo></math> and two temporary shortcuts
+          <math><msub><mi>D</mi><mn>1</mn></msub><mo>,</mo><msub><mi>D</mi><mn>2</mn></msub></math>
+          receive the same normalized deep features. The shortcuts oppose the input layer’s update. At inference we remove both shortcuts.</figcaption>
+      </figure>
+
+      <figure id="velocity-figure">
+        <div class="experiment">
+          <svg id="velocity" viewBox="0 0 500 267" role="img" aria-labelledby="velocity-title velocity-desc">
+            <title id="velocity-title">Prediction in velocity space, schematic</title>
+            <desc id="velocity-desc">The coral arrow starts at the frozen prediction. The purple arrow points back toward the conditional mean. Reduce the shortcut scale to see the input layer’s contribution alone.</desc>
+            <defs>
+              <marker id="rose-tip" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="10" refX="10" refY="5" orient="auto">
+                <path d="M0 0 12 5 0 10 2 5Z" fill="#D85464"/>
+              </marker>
+              <marker id="purple-tip" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="10" refX="10" refY="5" orient="auto">
+                <path d="M0 0 12 5 0 10 2 5Z" fill="#8464B8"/>
+              </marker>
+              <marker id="teal-tip" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+                <path d="M0 0 10 4 0 8 2 4Z" fill="#2CA8A4"/>
+              </marker>
+            </defs>
+            <ellipse cx="349" cy="82" rx="83" ry="26" transform="rotate(-23 349 82)" fill="#2CA8A4" fill-opacity=".08"/>
+            <text x="326" y="26" text-anchor="middle" fill="#216E6B">High-fidelity region</text>
+            <g transform="translate(195.4 183.55)" stroke="#C8BCE2" stroke-dasharray="4 4" fill="none">
+              <circle r="22"/>
+              <circle r="44"/>
+              <circle r="66"/>
+            </g>
+            <text x="265" y="246" fill="#716981">Iso-MSE contours</text>
+            <path d="M177 154 468 76" stroke="#2CA8A4" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#teal-tip)"/>
+            <g fill="#216E6B" text-anchor="end">
+              <text x="483" y="140" textLength="99" lengthAdjust="spacingAndGlyphs">CFG direction</text>
+              <text x="460" y="162" font-style="italic">v<tspan class="index" dy="4" font-style="italic">c</tspan><tspan dy="-4"> − v</tspan><tspan class="index" dy="4">∅</tspan></text>
+            </g>
+            <g transform="translate(23 30)" font-size="20">
+              <path d="M0-6H39" stroke="#D85464" stroke-width="3" marker-end="url(#rose-tip)"/>
+              <text x="54" fill="#AC3448"><tspan font-style="italic">α</tspan> Δ<tspan class="index" dy="4" font-style="italic">W</tspan><tspan dx="-11" dy="-12" font-size="14">∗</tspan></text>
+              <path d="M39 26H0" stroke="#8464B8" stroke-width="3" marker-end="url(#purple-tip)"/>
+              <text x="54" y="32" fill="#73549F" font-style="italic">s<tspan class="index" dy="4">D</tspan><tspan dy="-4" font-style="normal"> Δ</tspan><tspan class="index" dy="4">D</tspan><tspan dx="-9" dy="-12" font-size="14">∗</tspan></text>
+            </g>
+            <g stroke-width="3.2" fill="none">
+              <path id="vector-w" d="M177 154 333.4 88.55" stroke="#D85464" marker-end="url(#rose-tip)"/>
+              <path id="vector-d" d="M333.4 88.55 195.4 183.55" stroke="#8464B8" marker-end="url(#purple-tip)"/>
+            </g>
+            <circle cx="177" cy="154" r="4.6" fill="white" stroke="#282430" stroke-width="1.7"/>
+            <text x="138" y="142" class="variable">v<tspan class="index" dy="4">θ</tspan><tspan font-size="11" font-style="normal" dy="2.5">0</tspan></text>
+            <circle cx="195.4" cy="183.55" r="3.3" fill="#8C84A8"/>
+            <text x="222" y="219" class="variable">μ<tspan class="index" dy="4">c</tspan></text>
+            <g id="prediction" transform="translate(195.4 183.55)">
+              <circle r="5" stroke="white" stroke-width="1.4"/>
+              <g id="prediction-label" transform="translate(17 6)">
+                <text text-anchor="middle" class="variable">v</text>
+                <path d="M-3-11 0-14 3-11" stroke="#282430" stroke-width="1.2" fill="none"/>
+              </g>
+            </g>
+          </svg>
+          <div class="scales">
+            <p>Velocity space <span>(schematic)</span></p>
+            <div>
+              <label for="shortcut-scale">Shortcut scale <math><msub><mi>s</mi><mi>D</mi></msub></math></label>
+              <output for="shortcut-scale">1.00</output>
+              <input id="shortcut-scale" type="range" min="0" max="1" step="0.01" value="1">
+            </div>
+            <div>
+              <label for="inference-scale">Inference scale <math><mi>α</mi></math></label>
+              <output for="inference-scale">0.85</output>
+              <input id="inference-scale" type="range" min="0" max="1.5" step="0.01" value="0.85">
+            </div>
+          </div>
+        </div>
+        <figcaption id="velocity-caption" aria-live="polite"></figcaption>
+      </figure>
+
+      <h3>Caching previous-step deep features</h3>
+      <p>On SiT-XL/2, normalized deep features at consecutive steps have a mean cosine similarity of 0.9998. We cache these features and feed them back at the next step. The first step uses an empty cache.</p>
+      <math display="block" aria-label="Inference feedback with a zero initial cache">
+        <msub><mi>h</mi><mrow><mi>k</mi><mo>,</mo><mn>0</mn></mrow></msub>
+        <mo>=</mo><mi>e</mi><mo>(</mo><msub><mi>x</mi><msub><mi>t</mi><mi>k</mi></msub></msub><mo>)</mo>
+        <mo>+</mo><mi>α</mi><mi>W</mi><mo>(</mo><msub><mi>t</mi><mi>k</mi></msub><mo>)</mo>
+        <msub><mover accent="true"><mi>h</mi><mo>¯</mo></mover><mrow><mi>k</mi><mo>−</mo><mn>1</mn></mrow></msub>
+        <mo>,</mo><mspace width="1em"></mspace>
+        <msub><mover accent="true"><mi>h</mi><mo>¯</mo></mover><mn>0</mn></msub><mo>=</mo><mn mathvariant="bold">0</mn><mo>.</mo>
+      </math>
+      <p>For a fixed sampling schedule, we fold the channel modulations into one matrix per step offline. Each step then needs one matrix multiplication for feedback (+0.29% FLOPs on XL/2).</p>
+      <math display="block" aria-label="Offline folding of the timestep modulation">
+        <msub><mi>W</mi><mi>k</mi></msub><mo>=</mo>
+        <mi mathvariant="normal">diag</mi><mo>(</mo><mn mathvariant="bold">1</mn><mo>+</mo><mi>s</mi><mo>(</mo><msub><mi>t</mi><mi>k</mi></msub><mo>)</mo><mo>)</mo>
+        <mspace width="0.16em"></mspace><mi>W</mi><mspace width="0.16em"></mspace>
+        <mi mathvariant="normal">diag</mi><mo>(</mo><mn mathvariant="bold">1</mn><mo>+</mo><mi>g</mi><mo>(</mo><msub><mi>t</mi><mi>k</mi></msub><mo>)</mo><mo>)</mo><mo>.</mo>
+      </math>
+
+      <figure class="listing" id="algorithm">
+        <figcaption><strong>Algorithm 1.</strong> InL post-training and sampling in PyTorch style.</figcaption>
+        <button class="copy" data-copy="python" aria-live="polite">Copy</button>
+        <pre tabindex="0" aria-label="PyTorch pseudocode"><code id="python"><span># run(h, t, y, a, b): frozen blocks a+1..b</span>
+<span># W(t, h_bar): time-modulated d x d input linear layer</span>
+<span># D1, D2:      temporary d x d linear layers at l1, l</span>
+<b>def</b> train_step(x_t, t, y, v_gt):        <span># post-training</span>
+    <b>with</b> torch.no_grad():               <span># feature pass</span>
+        h_bar = ln(run(embed(x_t), t, y, 0, l))
+    h = embed(x_t) + W(t, h_bar)        <span># InL input layer</span>
+    h = run(h, t, y, 0, l1) + D1(h_bar) <span># shortcut 1</span>
+    h = run(h, t, y, l1, l) + D2(h_bar) <span># shortcut 2</span>
+    v = head(run(h, t, y, l, L), t, y)
+    <b>return</b> mse_loss(v, v_gt)            <span># 0% dropout</span>
+
+<b>def</b> sample(z, y, grid, alpha):          <span># inference w/o CFG</span>
+    x, h_bar = z, 0                     <span># D1, D2 removed</span>
+    <b>for</b> t, t_next <b>in</b> grid:              <span># N steps = N NFE</span>
+        h_l = run(embed(x) + alpha * W(t, h_bar),
+                  t, y, 0, l)
+        v = head(run(h_l, t, y, l, L), t, y)
+        x, h_bar = solver_step(x, v, t, t_next), ln(h_l)
+    <b>return</b> x</code></pre>
+      </figure>
+    </section>
+
+    <section id="visuals">
+      <h2>Visual Comparisons</h2>
+
+      <article id="sweep">
+        <h3>Continuous Inference Scale</h3>
+        <p>Each column follows one SiT-XL/2 seed from unguided sampling to
+          <math><mi>α</mi><mo>=</mo><mn>1.50</mn></math>. The slider shows the nearest of five recorded scales.</p>
+        <div class="sweep-controls">
+          <label for="sweep-slider"><math><mi>α</mi><mo>=</mo></math> <output for="sweep-slider">0.85</output></label>
+          <input id="sweep-slider" type="range" min="0" max="1.5" step="0.01" value="0.85" aria-label="Inference scale for the five shared seeds">
+          <label class="check"><input id="matrix" type="checkbox">Show full 5×5 matrix</label>
+        </div>
+        <div class="plate five" id="sweep-grid" data-collection></div>
+      </article>
+
+      <article id="removal">
+        <h3>Shortcut Removal on SiT-XL/2</h3>
+        <p>Keeping temporary shortcuts active (<math><msub><mi>s</mi><mi>D</mi></msub><mo>=</mo><mn>1</mn></math>) leaves samples blurry. Removing them (<math><msub><mi>s</mi><mi>D</mi></msub><mo>=</mo><mn>0</mn></math>) restores coherent structure and fine detail across 64 AB2 steps on shared seeds.</p>
+        <div class="choices" id="overview-switch" role="group" aria-label="ImageNet class examples">
+          <button data-group="main" aria-pressed="true">3 main classes</button>
+          <button data-group="extra" aria-pressed="false">5 additional classes</button>
+        </div>
+        <div class="plate removal-plate" id="overview" data-collection>
+          <div class="columns removal-cols">
+            <span class="class-col-head"></span>
+            <span>Unguided<small>64 NFE</small></span>
+            <span>Shortcuts on<small><math><msub><mi>s</mi><mi>D</mi></msub><mo>=</mo><mn>1</mn></math>, 64 NFE</small></span>
+            <span class="inl-col">InL<small><math><msub><mi>s</mi><mi>D</mi></msub><mo>=</mo><mn>0</mn></math>, 64 NFE</small></span>
+            <span>CFG<small>128 NFE</small></span>
+          </div>
+        </div>
+      </article>
+
+      <article id="text-to-image">
+        <h3>Zero-Shot Text-to-Image on FLUX.2-klein-base-4B</h3>
+        <p>Across 5,000 COCO prompts, InL at
+          <math><mi>α</mi><mo>=</mo><mn>0.65</mn></math> wins 94.2% of paired comparisons with unguided sampling by HPSv2.1, 90.7% by PickScore, and 80.3% by ImageReward. Mean HSV saturation at
+          <math><mi>α</mi><mo>=</mo><mn>0.35</mn></math> is 0.319, compared with 0.317 for real COCO photos.</p>
+        <div class="choices" id="benchmarks" role="group" aria-label="Text-to-image benchmark">
+          <button aria-controls="coco" aria-pressed="true">MS-COCO val2017</button>
+          <button aria-controls="geneval" aria-pressed="false">GenEval</button>
+          <button aria-controls="dpg" aria-pressed="false">DPG-Bench</button>
+        </div>
+        <div id="coco">
+          <div class="plate three" id="coco-main"></div>
+          <div class="plate five" id="coco-more"></div>
+        </div>
+        <div id="geneval" class="plate four" hidden></div>
+        <div id="dpg" class="plate four" hidden></div>
+      </article>
+
+      <article id="gallery">
+        <h3>ImageNet-256 Gallery</h3>
+        <p>Both models sample without guidance at 250 NFE.</p>
+        <figure>
+          <figcaption>REPA-SiT-XL/2 (<math><mi>α</mi><mo>=</mo><mn>0.90</mn></math>)</figcaption>
+          <div id="repa" class="gallery-grid" data-collection></div>
+        </figure>
+        <figure>
+          <figcaption>DiT-XL/2 (<math><mi>α</mi><mo>=</mo><mn>0.85</mn></math>)</figcaption>
+          <div id="dit" class="gallery-grid" data-collection></div>
+        </figure>
+      </article>
+    </section>
+
+    <section id="results">
+      <h2>Quantitative Results</h2>
+
+      <figure id="analysis">
+        <div class="curves">
+          <div class="plot">
+            <svg id="nfe" viewBox="-3 -5 326 275" role="img" tabindex="0" aria-label="Sampling steps on SiT-XL/2. Use the arrow keys to inspect FID by NFE."></svg>
+          </div>
+          <div class="plot">
+            <svg id="scale" viewBox="-3 -5 326 275" role="img" tabindex="0" aria-label="Inference scale at 250 NFE. Use the arrow keys to inspect FID by scale."></svg>
+          </div>
+          <div class="plot">
+            <svg id="alignment" viewBox="-3 -5 326 275" role="img" tabindex="0" aria-label="Alignment with the CFG direction. Use the arrow keys to inspect cosine similarity by denoising time."></svg>
+          </div>
+        </div>
+        <figcaption><strong>Figure 5. Sampling steps, inference scale, and CFG alignment.</strong> In (a), deterministic AB2 sampling on SiT-XL/2 is plotted from 8 to 128 NFE (8 to 64 steps for InL and 4 to 64 steps for CFG). At 64 NFE, InL reaches 1.94 FID and outperforms both 128-NFE AB2 CFG (1.99) and 500-NFE SDE CFG (1.96, dotted). In (b), all three XL/2 backbones reach their lowest measured FID near
+          <math><mi>α</mi><mo>=</mo><mn>0.85</mn></math>. In (c), the input update aligns with the CFG direction early in denoising while the shortcuts point in the opposite direction.</figcaption>
+      </figure>
+
+      <figure>
+        <figcaption id="imagenet-title"><strong>Table 1. ImageNet 256×256 generation.</strong> We evaluate 50,000 fixed-seed samples per backbone. Latency is denoising time on one H100 for 250 sampling steps. Parentheses show the speedup over CFG.</figcaption>
+        <div class="table-wrapper" role="region" tabindex="0" aria-labelledby="imagenet-title">
+          <table id="imagenet" aria-labelledby="imagenet-title">
+            <thead>
+              <tr>
+                <th scope="col">Method</th><th scope="col">Train<br>ep.</th><th scope="col">Train.<br>params</th><th scope="col">Infer.<br>params</th><th scope="col">NFE</th><th scope="col">ms/img</th>
+                <th scope="col">FID ↓</th><th scope="col">sFID ↓</th><th scope="col">IS ↑</th><th scope="col">Prec. ↑</th><th scope="col">Rec. ↑</th>
+                <th scope="col"><math><msub><mtext>FD</mtext><mtext>DINOv2</mtext></msub></math> ↓</th>
+              </tr>
+            </thead>
+            <tbody data-minutes="9">
+              <tr class="backbone"><th colspan="12" scope="rowgroup"><span>SiT-B/2</span></th></tr>
+              <tr class="reference cfg"><th scope="row">CFG (<math><mi>w</mi><mo>=</mo><mn>1.5</mn></math>)</th><td>0</td><td>0.0M</td><td>130M</td><td>500</td><td>65.2</td><td>9.79</td><td>5.01</td><td>123.2</td><td>0.74</td><td>0.55</td><td>418.8</td></tr>
+              <tr class="base"><th scope="row">Unguided</th><td>0</td><td>0.0M</td><td>130M</td><td>250</td><td>32.7</td><td>28.06</td><td>6.39</td><td>54.0</td><td>0.57</td><td><b>0.65</b></td><td>640.3</td></tr>
+              <tr class="inl"><th scope="row">InL</th><td>+2.0</td><td>2.1M</td><td>131M</td><td>250</td><td>36.5 <small>(1.79×)</small></td><td><b>12.21</b></td><td><b>6.08</b></td><td><b>93.5</b></td><td><b>0.69</b></td><td>0.58</td><td><b>381.4</b></td></tr>
+            </tbody>
+            <tbody data-minutes="24">
+              <tr class="backbone"><th colspan="12" scope="rowgroup"><span>SiT-L/2</span></th></tr>
+              <tr class="reference cfg"><th scope="row">CFG (<math><mi>w</mi><mo>=</mo><mn>1.5</mn></math>)</th><td>0</td><td>0.0M</td><td>458M</td><td>500</td><td>191.2</td><td>3.54</td><td>4.60</td><td>204.7</td><td>0.82</td><td>0.54</td><td>183.1</td></tr>
+              <tr class="base"><th scope="row">Unguided</th><td>0</td><td>0.0M</td><td>458M</td><td>250</td><td>95.6</td><td>13.66</td><td><b>5.19</b></td><td>91.8</td><td>0.66</td><td><b>0.65</b></td><td>360.2</td></tr>
+              <tr class="inl"><th scope="row">InL</th><td>+2.0</td><td>3.5M</td><td>460M</td><td>250</td><td>99.9 <small>(1.91×)</small></td><td><b>5.05</b></td><td>5.93</td><td><b>162.5</b></td><td><b>0.78</b></td><td>0.55</td><td><b>157.3</b></td></tr>
+            </tbody>
+            <tbody data-minutes="34">
+              <tr class="backbone"><th colspan="12" scope="rowgroup"><span>DiT-XL/2</span></th></tr>
+              <tr class="reference cfg"><th scope="row">CFG (<math><mi>w</mi><mo>=</mo><mn>1.5</mn></math>)</th><td>0</td><td>0.0M</td><td>675M</td><td>500</td><td>283.3</td><td>2.16</td><td>4.59</td><td>279.4</td><td>0.83</td><td>0.58</td><td>74.4</td></tr>
+              <tr class="reference"><th scope="row">TaylorSeer (CFG)</th><td>0</td><td>0.0M</td><td>675M</td><td>36<sup>*</sup></td><td>—</td><td>2.34</td><td>4.69</td><td>238.4</td><td>—</td><td>—</td><td>—</td></tr>
+              <tr class="reference"><th scope="row">Model-Guidance</th><td>1400</td><td>674.8M</td><td>675M</td><td>1000</td><td>—</td><td>2.03</td><td>4.36</td><td>292.1</td><td>0.81</td><td>0.66</td><td>—</td></tr>
+              <tr class="reference"><th scope="row">fwDiT (6-block + LoRA)</th><td>+1.6</td><td>161.3M</td><td>820M</td><td>250<sup>*</sup></td><td>—</td><td>1.86</td><td>3.87</td><td>213.5</td><td>0.78</td><td>0.63</td><td>68.4</td></tr>
+              <tr class="base"><th scope="row">Unguided</th><td>0</td><td>0.0M</td><td>675M</td><td>250</td><td>141.6</td><td>9.36</td><td>6.79</td><td>124.1</td><td>0.67</td><td><b>0.67</b></td><td>205.6</td></tr>
+              <tr><th scope="row">GFT</th><td>+28</td><td>675.0M</td><td>675M</td><td>50</td><td>—</td><td>1.99</td><td>—</td><td>266.6</td><td><b>0.81</b></td><td>0.60</td><td>—</td></tr>
+              <tr><th scope="row">SCALE</th><td>&lt;+70</td><td>674.8M</td><td>675M</td><td>50</td><td>—</td><td>1.87</td><td>—</td><td><b>268.0</b></td><td><b>0.81</b></td><td>0.60</td><td>—</td></tr>
+              <tr class="inl"><th scope="row">InL</th><td>+2.0</td><td>4.4M</td><td>677M</td><td>250</td><td>143.0 <small>(1.98×)</small></td><td><b>1.76</b></td><td><b>3.96</b></td><td>220.3</td><td>0.77</td><td>0.64</td><td><b>64.0</b></td></tr>
+            </tbody>
+            <tbody data-minutes="44">
+              <tr class="backbone"><th colspan="12" scope="rowgroup"><span>SiT-XL/2</span></th></tr>
+              <tr class="reference cfg"><th scope="row">CFG (<math><mi>w</mi><mo>=</mo><mn>1.5</mn></math>)</th><td>0</td><td>0.0M</td><td>675M</td><td>500</td><td>284.1</td><td>1.96</td><td>4.47</td><td>270.6</td><td>0.82</td><td>0.59</td><td>90.1</td></tr>
+              <tr class="reference"><th scope="row">CFG-Zero*</th><td>0</td><td>0.0M</td><td>675M</td><td>500</td><td>—</td><td>2.10</td><td>4.59</td><td>258.9</td><td>0.80</td><td>0.61</td><td>—</td></tr>
+              <tr class="reference"><th scope="row">fwDiT (6-block + LoRA)</th><td>+2.0</td><td>161.3M</td><td>820M</td><td>250<sup>*</sup></td><td>—</td><td>1.70</td><td>4.08</td><td>229.5</td><td>0.78</td><td>0.63</td><td>74.5</td></tr>
+              <tr class="base"><th scope="row">Unguided</th><td>0</td><td>0.0M</td><td>675M</td><td>250</td><td>142.5</td><td>8.54</td><td>6.19</td><td>131.8</td><td>0.69</td><td>0.67</td><td>225.2</td></tr>
+              <tr><th scope="row">CAFM</th><td>+10</td><td>1347.0M</td><td>675M</td><td>250</td><td>—</td><td>3.63</td><td>4.72</td><td>178.1</td><td>0.71</td><td><b>0.69</b></td><td>—</td></tr>
+              <tr><th scope="row">MeanFlow-XL/2+</th><td>1000</td><td>676.4M</td><td>676M</td><td>2</td><td>—</td><td>2.20</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+              <tr class="inl"><th scope="row">InL</th><td>+2.0</td><td>4.4M</td><td>677M</td><td>250</td><td>144.5 <small>(1.97×)</small></td><td><b>1.90</b></td><td><b>4.09</b></td><td><b>233.4</b></td><td><b>0.80</b></td><td>0.61</td><td><b>80.4</b></td></tr>
+            </tbody>
+            <tbody data-minutes="33">
+              <tr class="backbone"><th colspan="12" scope="rowgroup"><span>REPA-SiT-XL/2</span></th></tr>
+              <tr class="reference cfg"><th scope="row">Interval CFG (<math><mi>w</mi><mo>=</mo><mn>1.8</mn></math>)</th><td>0</td><td>0.0M</td><td>675M</td><td>422</td><td>237.6</td><td>1.30</td><td>4.62</td><td>307.1</td><td>0.79</td><td>0.65</td><td>53.8</td></tr>
+              <tr class="reference"><th scope="row">RAE (<math><msup><mtext>DiT</mtext><mtext>DH</mtext></msup></math>)</th><td>800</td><td>838.4M</td><td>839M</td><td>50</td><td>—</td><td>1.51</td><td>—</td><td>242.9</td><td>0.79</td><td>0.63</td><td>—</td></tr>
+              <tr class="reference"><th scope="row">fwDiT (6-block + LoRA)</th><td>+2.4</td><td>161.3M</td><td>820M</td><td>250<sup>*</sup></td><td>—</td><td>1.24</td><td>4.15</td><td>263.6</td><td>0.79</td><td>0.66</td><td>39.1</td></tr>
+              <tr class="base"><th scope="row">Unguided</th><td>0</td><td>0.0M</td><td>675M</td><td>250</td><td>140.0</td><td>5.80</td><td>5.67</td><td>156.7</td><td>0.70</td><td><b>0.68</b></td><td>143.0</td></tr>
+              <tr><th scope="row">REG</th><td>800</td><td>684.7M</td><td>677M</td><td>250</td><td>—</td><td>1.80</td><td>4.59</td><td>230.8</td><td>0.77</td><td>0.66</td><td>—</td></tr>
+              <tr><th scope="row">REPA-E (e2e VAE)</th><td>800</td><td>755.6M</td><td>675M</td><td>250</td><td>—</td><td>1.69</td><td>4.17</td><td>219.3</td><td>0.77</td><td>0.67</td><td>—</td></tr>
+              <tr class="inl"><th scope="row">InL</th><td>+2.0</td><td>4.4M</td><td>677M</td><td>250</td><td>143.1 <small>(1.66×)</small></td><td><b>1.32</b></td><td><b>4.04</b></td><td><b>252.5</b></td><td><b>0.78</b></td><td>0.66</td><td><b>46.5</b></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">Trainable parameters include all weights optimized during training. Inference parameters count the backbone and any retained input layer. An asterisk on NFE marks FLOP-equivalent evaluations. Bold marks the best comparable result without guidance at up to 250 NFE per backbone.</p>
+      </figure>
+
+      <figure>
+        <figcaption id="flux-title"><strong>Table 2. Zero-shot text-to-image generation on FLUX.2-klein-base-4B.</strong> We post-train InL on CC12M with a frozen 3.88B backbone (3.89B with InL) and evaluate at 512×512. Cost is relative to 32-step unguided sampling.</figcaption>
+        <div class="table-wrapper" role="region" tabindex="0" aria-labelledby="flux-title">
+          <table id="flux-results" aria-labelledby="flux-title">
+            <thead>
+              <tr>
+                <th scope="col">Method</th><th scope="col">Steps<br>/ NFE</th><th scope="col">Cost</th><th scope="col">FID ↓</th>
+                <th scope="col"><math><msub><mtext>FD</mtext><mtext>DINOv2</mtext></msub></math> ↓</th><th scope="col">Prec. ↑</th><th scope="col">Rec. ↑</th><th scope="col">CLIP ↑</th>
+                <th scope="col">HPSv2.1 ↑</th><th scope="col">GenEval ↑</th><th scope="col">DPG ↑</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="reference"><th scope="row">Real COCO val2017 photos</th><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>24.74</td><td>—</td><td>—</td></tr>
+              <tr class="reference"><th scope="row">FLUX.2-klein-4B (4-step distilled)</th><td>4 / 4</td><td>0.15×</td><td>30.95</td><td>321.2</td><td>0.78</td><td>0.38</td><td>0.390</td><td>29.38</td><td>—</td><td>—</td></tr>
+              <tr class="reference"><th scope="row">CFG (<math><mi>w</mi><mo>=</mo><mn>4.0</mn></math>, equal NFE)</th><td>16 / 32</td><td>1.00×</td><td>27.65</td><td>295.6</td><td>0.72</td><td>0.44</td><td>0.382</td><td>28.00</td><td>—</td><td>—</td></tr>
+              <tr class="reference"><th scope="row">CFG (<math><mi>w</mi><mo>=</mo><mn>4.0</mn></math>, equal steps)</th><td>32 / 64</td><td>1.97×</td><td>27.09</td><td>291.5</td><td>0.73</td><td>0.45</td><td>0.382</td><td>28.26</td><td>0.748</td><td>85.35</td></tr>
+              <tr class="midrule"><th scope="row">Unguided (<math><mi>w</mi><mo>=</mo><mn>1.0</mn></math>)</th><td>32 / 32</td><td>1.00×</td><td>23.20</td><td>341.6</td><td>0.52</td><td><b>0.68</b></td><td>0.339</td><td>21.20</td><td>0.390</td><td>76.52</td></tr>
+              <tr><th scope="row">LoRA-<math><mi>r</mi><mn>32</mn></math> (0% drop, unmerged)</th><td>32 / 32</td><td>1.34×</td><td>21.56</td><td>295.7</td><td>0.57</td><td>0.64</td><td>0.331</td><td>21.47</td><td>0.351</td><td>75.05</td></tr>
+              <tr><th scope="row">InL (no shortcuts, <math><mi>α</mi><mo>=</mo><mn>0.50</mn></math>)</th><td>32 / 32</td><td>1.02×</td><td>20.16</td><td>279.8</td><td>0.61</td><td>0.63</td><td>0.342</td><td>22.48</td><td>0.397</td><td>77.29</td></tr>
+              <tr class="inl midrule"><th scope="row">InL (16 steps, <math><mi>α</mi><mo>=</mo><mn>0.50</mn></math>)</th><td>16 / 16</td><td>0.52×</td><td>19.51</td><td>241.9</td><td>0.69</td><td>0.55</td><td>0.356</td><td>24.57</td><td>—</td><td>—</td></tr>
+              <tr class="inl"><th scope="row">InL (<math><mi>α</mi><mo>=</mo><mn>0.35</mn></math>)</th><td>32 / 32</td><td>1.01×</td><td><b>18.16</b></td><td>232.4</td><td>0.67</td><td>0.60</td><td>0.357</td><td>24.61</td><td>—</td><td>—</td></tr>
+              <tr class="inl"><th scope="row">InL (<math><mi>α</mi><mo>=</mo><mn>0.50</mn></math>)</th><td>32 / 32</td><td>1.01×</td><td>19.10</td><td><b>229.5</b></td><td>0.71</td><td>0.56</td><td><b>0.358</b></td><td>25.37</td><td>0.530</td><td>80.71</td></tr>
+              <tr class="inl"><th scope="row">InL (<math><mi>α</mi><mo>=</mo><mn>0.65</mn></math>)</th><td>32 / 32</td><td>1.01×</td><td>20.35</td><td>235.7</td><td><b>0.72</b></td><td>0.53</td><td><b>0.358</b></td><td><b>25.83</b></td><td><b>0.537</b></td><td><b>81.03</b></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">FID, <math><msub><mtext>FD</mtext><mtext>DINOv2</mtext></msub></math>, precision, recall, CLIP, and HPSv2.1 use MS-COCO val2017. Bold marks the best result without guidance.</p>
+      </figure>
+
+      <figure id="ablations">
+        <figcaption><strong>Table 3. Pre-training without label dropout and SiT-XL/2 ablations.</strong> After 80 epochs of SiT-B/2 pre-training at 0% label dropout, 2 epochs of InL lower FID by 52% with AB2 and 48% with SDE. SiT-XL/2 uses 250 SDE steps at
+          <math><mi>α</mi><mo>=</mo><mn>0.85</mn></math> unless noted.</figcaption>
+        <div class="small-tables">
+          <div class="table-wrapper">
+            <table id="dropout">
+              <caption>SiT-B/2 with 0% label dropout</caption>
+              <thead><tr><th scope="col">Sampler (NFE)</th><th scope="col">Method</th><th scope="col">FID ↓</th><th scope="col">IS ↑</th><th scope="col"><math><msub><mtext>FD</mtext><mtext>DINOv2</mtext></msub></math> ↓</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">AB2 (50)</th><td>Unguided</td><td>35.72</td><td>42.8</td><td>747.1</td></tr>
+                <tr class="inl"><th scope="row">AB2 (50)</th><td>InL&#160;(<math><mi>α</mi><mo>=</mo><mn>1.00</mn></math>)</td><td><b>17.23</b></td><td><b>73.4</b></td><td><b>499.6</b></td></tr>
+                <tr class="midrule"><th scope="row">SDE (250)</th><td>Unguided</td><td>33.84</td><td>45.7</td><td>729.0</td></tr>
+                <tr class="inl"><th scope="row">SDE (250)</th><td>InL&#160;(<math><mi>α</mi><mo>=</mo><mn>1.05</mn></math>)</td><td><b>17.48</b></td><td><b>72.5</b></td><td><b>473.6</b></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-wrapper">
+            <table id="shortcuts">
+              <caption>Temporary shortcuts</caption>
+              <thead><tr><th scope="col">Setting</th><th scope="col">FID ↓</th><th scope="col"><math><msub><mtext>FD</mtext><mtext>DINOv2</mtext></msub></math> ↓</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">No shortcuts</th><td>5.38</td><td>166.7</td></tr>
+                <tr><th scope="row">Kept (<math><msub><mi>s</mi><mi>D</mi></msub><mo>=</mo><mn>1</mn></math>)</th><td>4.90</td><td>157.3</td></tr>
+                <tr><th scope="row">Half (<math><msub><mi>s</mi><mi>D</mi></msub><mo>=</mo><mn>0.5</mn></math>)</th><td>2.25</td><td>106.3</td></tr>
+                <tr class="inl"><th scope="row">Removed (<math><msub><mi>s</mi><mi>D</mi></msub><mo>=</mo><mn>0</mn></math>)</th><td><b>1.90</b></td><td><b>80.4</b></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-wrapper">
+            <table id="freezing">
+              <caption>Backbone freezing vs. PEFT</caption>
+              <thead><tr><th scope="col">Backbone</th><th scope="col"><math><mi>Δ</mi><msub><mtext>FD</mtext><mtext>base</mtext></msub></math></th><th scope="col">FID ↓</th><th scope="col"><math><msub><mtext>FD</mtext><mtext>DINOv2</mtext></msub></math> ↓</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">LoRA-<math><mi>r</mi><mn>32</mn></math> + <math><mi>W</mi><mo>(</mo><mi>t</mi><mo>)</mo></math></th><td>+303.7</td><td>2.22</td><td>103.2</td></tr>
+                <tr><th scope="row">DiffFit + <math><mi>W</mi><mo>(</mo><mi>t</mi><mo>)</mo></math></th><td>+260.6</td><td>2.02</td><td>97.9</td></tr>
+                <tr><th scope="row">Frozen + static <math><mi>W</mi></math></th><td><b>0.0</b></td><td>2.06</td><td>87.0</td></tr>
+                <tr class="inl"><th scope="row">Frozen + <math><mi>W</mi><mo>(</mo><mi>t</mi><mo>)</mo></math></th><td><b>0.0</b></td><td><b>1.90</b></td><td><b>80.4</b></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-wrapper">
+            <table id="reuse">
+              <caption>Feature reuse</caption>
+              <thead><tr><th scope="col">Feature source</th><th scope="col">Passes</th><th scope="col">FID ↓</th><th scope="col">IS ↑</th><th scope="col"><math><msub><mtext>FD</mtext><mtext>DINOv2</mtext></msub></math> ↓</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">Same step (base)</th><td>500</td><td>2.20</td><td>211.2</td><td>100.6</td></tr>
+                <tr><th scope="row">Same step (InL)</th><td>500</td><td>1.91</td><td>232.6</td><td><b>80.2</b></td></tr>
+                <tr><th scope="row">Previous + extra step 1</th><td>251</td><td><b>1.88</b></td><td>232.8</td><td><b>80.2</b></td></tr>
+                <tr class="inl"><th scope="row">Previous (<math><msub><mover accent="true"><mi>h</mi><mo>¯</mo></mover><mn>0</mn></msub><mo>=</mo><mn>0</mn></math>)</th><td>250</td><td>1.90</td><td><b>233.4</b></td><td>80.4</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-wrapper">
+            <table id="placement">
+              <caption>Shortcut placement</caption>
+              <thead><tr><th scope="col">Blocks <math><mo>(</mo><msub><mi>ℓ</mi><mn>1</mn></msub><mo>,</mo><mi>ℓ</mi><mo>)</mo></math></th><th scope="col">FID ↓</th><th scope="col"><math><msub><mtext>FD</mtext><mtext>DINOv2</mtext></msub></math> ↓</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">None</th><td>5.38</td><td>166.7</td></tr>
+                <tr><th scope="row">Early and late (4, 22)</th><td>2.20</td><td>101.1</td></tr>
+                <tr><th scope="row">Late only (22)</th><td>2.19</td><td>105.6</td></tr>
+                <tr class="inl"><th scope="row">Upper half (16, 22)</th><td><b>1.90</b></td><td><b>80.4</b></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-wrapper">
+            <table id="depth">
+              <caption>Feature depth</caption>
+              <thead><tr><th scope="col">Block <math><mi>ℓ</mi></math></th><th scope="col">FID ↓</th><th scope="col"><math><msub><mtext>FD</mtext><mtext>DINOv2</mtext></msub></math> ↓</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">Unguided</th><td>8.54</td><td>225.2</td></tr>
+                <tr><th scope="row">Middle (<math><mi>ℓ</mi><mo>=</mo><mn>16</mn></math>)</th><td>7.42</td><td>209.9</td></tr>
+                <tr><th scope="row">Last (<math><mi>ℓ</mi><mo>=</mo><mn>28</mn></math>)</th><td>2.28</td><td><b>64.7</b></td></tr>
+                <tr class="inl"><th scope="row">Late (<math><mi>ℓ</mi><mo>=</mo><mn>22</mn></math>)</th><td><b>1.90</b></td><td>80.4</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <p class="note"><math><mi>Δ</mi><msub><mtext>FD</mtext><mtext>base</mtext></msub></math> measures drift in the backbone’s <math><msub><mtext>FD</mtext><mtext>DINOv2</mtext></msub></math> at <math><mi>α</mi><mo>=</mo><mn>0</mn></math> after post-training.</p>
+      </figure>
+    </section>
+
+    <section id="bibtex">
+      <h2>BibTeX</h2>
+      <div class="listing">
+        <button class="copy" data-copy="citation" aria-live="polite">Copy</button>
+        <pre tabindex="0" aria-label="BibTeX citation"><code id="citation">@article{li2026inl,
+  title   = {Eliminating Classifier-Free Guidance in Diffusion Transformers with One Linear Layer},
+  author  = {Li, Bocheng and Xu, Linli},
+  journal = {arXiv preprint},
+  year    = {2026}
+}</code></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer>InL builds on <a href="https://github.com/facebookresearch/DiT">DiT</a>,
+    <a href="https://github.com/willisma/SiT">SiT</a>,
+    <a href="https://github.com/sihyun-yu/REPA">REPA</a>, and
+    <a href="https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B">FLUX.2-klein-base-4B</a>.</footer>
+
+  <dialog id="lightbox" aria-label="Enlarged image" aria-describedby="lightbox-caption">
+    <button class="close" aria-label="Close image" autofocus>×</button>
+    <img src="assets/tiles/gal_repa_00.webp" alt="">
+    <div>
+      <button class="previous" aria-label="Previous image">←</button>
+      <p id="lightbox-caption" aria-live="polite"></p>
+      <button class="next" aria-label="Next image">→</button>
+    </div>
+  </dialog>
+</body>
+</html>

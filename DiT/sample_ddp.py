@@ -13,12 +13,13 @@ For a simple single-GPU/CPU sampling script, see sample.py.
 """
 import torch
 import torch.distributed as dist
-from models import DiT_models
+from models import DiT_models, InLDiT, InLSampler, default_inl_alpha
 from download import find_model
 from diffusion import create_diffusion
 from diffusers.models import AutoencoderKL
 from tqdm import tqdm
 import os
+import hashlib
 from PIL import Image
 import numpy as np
 import math
@@ -29,15 +30,15 @@ def create_npz_from_sample_folder(sample_dir, num=50_000):
     """
     Builds a single .npz file from a folder of .png samples.
     """
-    samples = []
-    for i in tqdm(range(num), desc="Building .npz file from samples"):
-        sample_pil = Image.open(f"{sample_dir}/{i:06d}.png")
-        sample_np = np.asarray(sample_pil).astype(np.uint8)
-        samples.append(sample_np)
-    samples = np.stack(samples)
-    assert samples.shape == (num, samples.shape[1], samples.shape[2], 3)
+    first = np.asarray(Image.open(f"{sample_dir}/{0:06d}.png"), dtype=np.uint8)
+    samples = np.empty((num, first.shape[0], first.shape[1], 3), dtype=np.uint8)
+    samples[0] = first
+    for i in tqdm(range(1, num), desc="Building .npz file from samples"):
+        samples[i] = np.asarray(Image.open(f"{sample_dir}/{i:06d}.png"), dtype=np.uint8)
     npz_path = f"{sample_dir}.npz"
-    np.savez(npz_path, arr_0=samples)
+    tmp_path = f"{sample_dir}.tmp.npz"
+    np.savez(tmp_path, arr_0=samples)
+    os.replace(tmp_path, npz_path)
     print(f"Saved .npz file to {npz_path} [shape={samples.shape}].")
     return npz_path
 
@@ -65,6 +66,10 @@ def main(args):
         assert args.num_classes == 1000
 
     # Load model:
+    if args.per_proc_batch_size <= 0 or args.num_fid_samples <= 0:
+        raise ValueError("--per-proc-batch-size and --num-fid-samples must be positive integers.")
+    if args.num_sampling_steps < 2:
+        raise ValueError("DiT sampling requires --num-sampling-steps >= 2.")
     latent_size = args.image_size // 8
     model = DiT_models[args.model](
         input_size=latent_size,
@@ -72,19 +77,51 @@ def main(args):
     ).to(device)
     # Auto-download a pre-trained model or load a custom DiT checkpoint from train.py:
     ckpt_path = args.ckpt or f"DiT-XL-2-{args.image_size}x{args.image_size}.pt"
-    state_dict = find_model(ckpt_path)
+    if rank == 0:
+        state_dict = find_model(ckpt_path)
+    dist.barrier()
+    if rank != 0:
+        state_dict = find_model(ckpt_path)
     model.load_state_dict(state_dict)
+    inl_alpha = default_inl_alpha(args.model) if args.inl_alpha is None else args.inl_alpha
+    if args.inl_ckpt is not None:
+        if args.cfg_scale != 1.0:
+            raise ValueError("InL eliminates CFG; pass --cfg-scale 1.0.")
+        model = InLDiT.from_checkpoint(
+            model, args.inl_ckpt,
+            expected_model=args.model, expected_image_size=args.image_size, s_d=args.inl_s_d,
+        ).to(device)
     model.eval()  # important!
     diffusion = create_diffusion(str(args.num_sampling_steps))
-    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
+    folded_weights = (
+        model.fold_schedule(list(range(diffusion.num_timesteps))[::-1], alpha=inl_alpha)
+        if (args.inl_ckpt is not None and inl_alpha != 0.0) else None
+    )
+    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device).eval()
+    # Reseed after model/adapter/VAE init so ablations (e.g. s_d=0 vs s_d=1) share identical RNG streams
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
     assert args.cfg_scale >= 1.0, "In almost all cases, cfg_scale be >= 1.0"
-    using_cfg = args.cfg_scale > 1.0
+    using_cfg = (args.cfg_scale > 1.0) and (args.inl_ckpt is None)
 
     # Create folder to save samples:
     model_string_name = args.model.replace("/", "-")
-    ckpt_string_name = os.path.basename(args.ckpt).replace(".pt", "") if args.ckpt else "pretrained"
-    folder_name = f"{model_string_name}-{ckpt_string_name}-size-{args.image_size}-vae-{args.vae}-" \
-                  f"cfg-{args.cfg_scale}-seed-{args.global_seed}"
+    if args.inl_ckpt is not None:
+        p_abs = os.path.abspath(args.inl_ckpt)
+        base_id = os.path.abspath(args.ckpt) if args.ckpt else "default"
+        run_sig = f"{p_abs}|{base_id}|{args.per_proc_batch_size}|{args.tf32}"
+        run_id = hashlib.sha1(run_sig.encode("utf-8")).hexdigest()[:12]
+        prec = "bf16" if args.bf16 else "fp32"
+        folder_name = (
+            f"{model_string_name}-inl-{run_id}-size-{args.image_size}-vae-{args.vae}-"
+            f"a{inl_alpha}-sd{args.inl_s_d}-{args.sampler}-"
+            f"steps-{args.num_sampling_steps}-{prec}-n{args.num_fid_samples}-bs{args.per_proc_batch_size}-"
+            f"seed-{args.global_seed}"
+        )
+    else:
+        ckpt_string_name = os.path.basename(args.ckpt).replace(".pt", "") if args.ckpt else "pretrained"
+        folder_name = f"{model_string_name}-{ckpt_string_name}-size-{args.image_size}-vae-{args.vae}-" \
+                      f"cfg-{args.cfg_scale}-seed-{args.global_seed}"
     sample_folder_dir = f"{args.sample_dir}/{folder_name}"
     if rank == 0:
         os.makedirs(sample_folder_dir, exist_ok=True)
@@ -110,8 +147,14 @@ def main(args):
         z = torch.randn(n, model.in_channels, latent_size, latent_size, device=device)
         y = torch.randint(0, args.num_classes, (n,), device=device)
 
-        # Setup classifier-free guidance:
-        if using_cfg:
+        # Setup guidance:
+        if args.inl_ckpt is not None:
+            model_kwargs = dict(y=y)
+            sample_fn = InLSampler(
+                model, alpha=inl_alpha, s_d=args.inl_s_d,
+                use_bf16=args.bf16, folded_weights=folded_weights,
+            )
+        elif using_cfg:
             z = torch.cat([z, z], 0)
             y_null = torch.tensor([1000] * n, device=device)
             y = torch.cat([y, y_null], 0)
@@ -122,7 +165,8 @@ def main(args):
             sample_fn = model.forward
 
         # Sample images:
-        samples = diffusion.p_sample_loop(
+        loop_fn = diffusion.ddim_sample_loop if args.sampler == "ddim" else diffusion.p_sample_loop
+        samples = loop_fn(
             sample_fn, z.shape, z, clip_denoised=False, model_kwargs=model_kwargs, progress=False, device=device
         )
         if using_cfg:
@@ -140,7 +184,12 @@ def main(args):
     # Make sure all processes have finished saving their samples before attempting to convert to .npz
     dist.barrier()
     if rank == 0:
-        create_npz_from_sample_folder(sample_folder_dir, args.num_fid_samples)
+        npz_path = create_npz_from_sample_folder(sample_folder_dir, args.num_fid_samples)
+        if args.npz_manifest is not None:
+            tmp_m = f"{args.npz_manifest}.tmp"
+            with open(tmp_m, "w", encoding="utf-8") as f:
+                f.write(os.path.abspath(npz_path) + "\n")
+            os.replace(tmp_m, args.npz_manifest)
         print("Done.")
     dist.barrier()
     dist.destroy_process_group()
@@ -162,5 +211,14 @@ if __name__ == "__main__":
                         help="By default, use TF32 matmuls. This massively accelerates sampling on Ampere GPUs.")
     parser.add_argument("--ckpt", type=str, default=None,
                         help="Optional path to a DiT checkpoint (default: auto-download a pre-trained DiT-XL/2 model).")
+    parser.add_argument("--inl-ckpt", type=str, default=None,
+                        help="Path to an InL checkpoint (loads W(t) onto frozen backbone; omits temporary shortcuts).")
+    parser.add_argument("--inl-alpha", type=float, default=None,
+                        help="InL inference scale alpha (default: 0.85 on XL/2, 1.00 on B/2 and L/2).")
+    parser.add_argument("--inl-s-d", type=float, default=0.0,
+                        help="Temporary shortcut scale s_D at inference (default: 0.0, omitted).")
+    parser.add_argument("--sampler", type=str, choices=["ddpm", "ddim"], default="ddpm", help="Sampling algorithm.")
+    parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=False, help="Run InL forward in bfloat16.")
+    parser.add_argument("--npz-manifest", type=str, default=None, help="Optional file path to record the generated .npz path.")
     args = parser.parse_args()
     main(args)

@@ -88,6 +88,9 @@ class ode:
         rtol,
     ):
         self.drift = drift
+        self.t0 = float(t0)
+        self.t1 = float(t1)
+        self.num_steps = int(num_steps)
         self.t = th.linspace(t0, t1, num_steps)
         self.atol = atol
         self.rtol = rtol
@@ -96,6 +99,20 @@ class ode:
     def sample(self, x, model, **model_kwargs):
         
         device = x[0].device if isinstance(x, tuple) else x.device
+        if self.sampler_type == "ab2":
+            steps = self.num_steps
+            ts = th.linspace(self.t0, self.t1, steps + 1).tolist()
+            dt = (self.t1 - self.t0) / steps
+            cur = x
+            t0 = th.full((cur.size(0),), ts[0], device=device, dtype=cur.dtype)
+            v_prev = self.drift(cur, t0, model, **model_kwargs)
+            cur = cur + dt * v_prev
+            for i in range(1, steps):
+                ti = th.full((cur.size(0),), ts[i], device=device, dtype=cur.dtype)
+                v_cur = self.drift(cur, ti, model, **model_kwargs)
+                cur = cur + dt * (1.5 * v_cur - 0.5 * v_prev)
+                v_prev = v_cur
+            return [cur]
         def _fn(t, x):
             t = th.ones(x[0].size(0)).to(device) * t if isinstance(x, tuple) else th.ones(x.size(0)).to(device) * t
             model_output = self.drift(x, t, model, **model_kwargs)

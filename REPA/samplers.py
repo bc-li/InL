@@ -181,3 +181,39 @@ def euler_maruyama_sampler(
     mean_x = x_cur + dt * d_cur
                     
     return mean_x
+
+
+def ab2_sampler(
+        model,
+        latents,
+        y,
+        num_steps=64,
+        heun=False,  # unused; kept for API compatibility
+        cfg_scale=1.0,
+        guidance_low=0.0,
+        guidance_high=1.0,
+        path_type="linear",
+        ):
+    """Fixed-step 2nd-order Adams-Bashforth ODE sampler in REPA time (t: 1 -> 0, 1 NFE/step)."""
+    if cfg_scale > 1.0:
+        y_null = torch.tensor([1000] * y.size(0), device=y.device)
+    _dtype = latents.dtype
+    t_steps = torch.linspace(1.0, 0.0, num_steps + 1, dtype=torch.float64)
+    dt = -1.0 / num_steps
+    x = latents.to(torch.float64)
+    device = x.device
+    v_prev = None
+    with torch.no_grad():
+        for i in range(num_steps):
+            t_cur = t_steps[i]
+            use_cfg = cfg_scale > 1.0 and (guidance_low <= t_cur <= guidance_high)
+            model_input = torch.cat([x, x], dim=0) if use_cfg else x
+            y_cur = torch.cat([y, y_null], dim=0) if use_cfg else y
+            time_input = torch.full((model_input.size(0),), float(t_cur), device=device, dtype=_dtype)
+            v_cur = model(model_input.to(dtype=_dtype), time_input, y=y_cur)[0].to(torch.float64)
+            if use_cfg:
+                v_c, v_u = v_cur.chunk(2)
+                v_cur = v_u + cfg_scale * (v_c - v_u)
+            x = x + dt * (v_cur if v_prev is None else (1.5 * v_cur - 0.5 * v_prev))
+            v_prev = v_cur
+    return x

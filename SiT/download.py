@@ -5,6 +5,7 @@
 Functions for downloading pre-trained SiT models
 """
 from torchvision.datasets.utils import download_url
+import argparse
 import torch
 import os
 
@@ -12,15 +13,26 @@ import os
 pretrained_models = {'SiT-XL-2-256x256.pt'}
 
 
+def load_checkpoint(path):
+    """Load a trusted SiT checkpoint safely across PyTorch versions (supports legacy Namespace args)."""
+    try:
+        return torch.load(path, map_location=lambda storage, loc: storage, weights_only=True)
+    except Exception:
+        if hasattr(torch.serialization, "safe_globals"):
+            with torch.serialization.safe_globals([argparse.Namespace]):
+                return torch.load(path, map_location=lambda storage, loc: storage, weights_only=True)
+        return torch.load(path, map_location=lambda storage, loc: storage, weights_only=False)
+
+
 def find_model(model_name):
     """
     Finds a pre-trained SiT model, downloading it if necessary. Alternatively, loads a model from a local path.
     """
-    if model_name in pretrained_models:  
+    if model_name in pretrained_models:
         return download_model(model_name)
-    else:  
+    else:
         assert os.path.isfile(model_name), f'Could not find SiT checkpoint at {model_name}'
-        checkpoint = torch.load(model_name, map_location=lambda storage, loc: storage)
+        checkpoint = load_checkpoint(model_name)
         if "ema" in checkpoint:  # supports checkpoints from train.py
             checkpoint = checkpoint["ema"]
         return checkpoint
@@ -36,5 +48,5 @@ def download_model(model_name):
         os.makedirs('pretrained_models', exist_ok=True)
         web_path = f'https://www.dl.dropboxusercontent.com/scl/fi/as9oeomcbub47de5g4be0/SiT-XL-2-256.pt?rlkey=uxzxmpicu46coq3msb17b9ofa&dl=0'
         download_url(web_path, 'pretrained_models', filename=model_name)
-    model = torch.load(local_path, map_location=lambda storage, loc: storage)
+    model = load_checkpoint(local_path)
     return model

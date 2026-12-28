@@ -27,7 +27,8 @@ import argparse
 import logging
 import os
 
-from models import DiT_models
+from models import DiT_models, InLDiT
+from download import find_model
 from diffusion import create_diffusion
 from diffusers.models import AutoencoderKL
 
@@ -112,10 +113,18 @@ def main(args):
     Trains a new DiT model.
     """
     assert torch.cuda.is_available(), "Training currently requires at least one GPU."
+    if args.global_batch_size <= 0 or args.epochs <= 0 or args.log_every <= 0 or args.ckpt_every <= 0:
+        raise ValueError("--global-batch-size, --epochs, --log-every, and --ckpt-every must be positive integers.")
+    max_train_steps = args.max_train_steps if args.max_train_steps is not None else (10_000 if args.inl else 0)
+    if args.inl and max_train_steps <= 0:
+        raise ValueError("--max-train-steps must be > 0 for --inl.")
+    if max_train_steps < 0:
+        raise ValueError("--max-train-steps must be >= 0.")
 
     # Setup DDP:
     dist.init_process_group("nccl")
-    assert args.global_batch_size % dist.get_world_size() == 0, f"Batch size must be divisible by world size."
+    if args.global_batch_size % dist.get_world_size() != 0:
+        raise ValueError("Batch size must be divisible by world size.")
     rank = dist.get_rank()
     device = rank % torch.cuda.device_count()
     seed = args.global_seed * dist.get_world_size() + rank
@@ -128,7 +137,14 @@ def main(args):
         os.makedirs(args.results_dir, exist_ok=True)  # Make results folder (holds all experiment subfolders)
         experiment_index = len(glob(f"{args.results_dir}/*"))
         model_string_name = args.model.replace("/", "-")  # e.g., DiT-XL/2 --> DiT-XL-2 (for naming folders)
-        experiment_dir = f"{args.results_dir}/{experiment_index:03d}-{model_string_name}"  # Create an experiment folder
+        suffix = "-InL" if args.inl else ""
+        while True:
+            experiment_dir = f"{args.results_dir}/{experiment_index:03d}-{model_string_name}{suffix}"
+            try:
+                os.makedirs(experiment_dir, exist_ok=False)
+                break
+            except FileExistsError:
+                experiment_index += 1
         checkpoint_dir = f"{experiment_dir}/checkpoints"  # Stores saved model checkpoints
         os.makedirs(checkpoint_dir, exist_ok=True)
         logger = create_logger(experiment_dir)
@@ -143,16 +159,48 @@ def main(args):
         input_size=latent_size,
         num_classes=args.num_classes
     )
-    # Note that parameter initialization is done within the DiT constructor
-    ema = deepcopy(model).to(device)  # Create an EMA of the model for use after training
-    requires_grad(ema, False)
-    model = DDP(model.to(device), device_ids=[rank])
+    use_bf16 = args.bf16 if args.bf16 is not None else bool(args.inl)
+    if use_bf16 and not torch.cuda.is_bf16_supported():
+        raise RuntimeError("bfloat16 requested on unsupported GPU; pass --no-bf16.")
+    if args.inl:
+        ckpt_path = args.pretrained_ckpt or f"DiT-XL-2-{args.image_size}x{args.image_size}.pt"
+        if args.pretrained_ckpt is None:
+            assert args.model == "DiT-XL/2" and args.image_size in [256, 512] and args.num_classes == 1000
+        if rank == 0:
+            state_dict = find_model(ckpt_path)
+        dist.barrier()
+        if rank != 0:
+            state_dict = find_model(ckpt_path)
+        model.load_state_dict(state_dict, strict=True)
+        model = InLDiT(
+            model,
+            feature_block=args.feature_block,
+            shortcut_block=args.shortcut_block,
+            use_shortcuts=True,
+        )
+        ema = None
+    else:
+        # Note that parameter initialization is done within the DiT constructor
+        ema = deepcopy(model).to(device)  # Create an EMA of the model for use after training
+        requires_grad(ema, False)
+    model = DDP(model.to(device), device_ids=[device])
+    ema_inl = (
+        {k: p.detach().float().clone() for k, p in model.module.named_parameters() if p.requires_grad}
+        if args.inl else None
+    )
     diffusion = create_diffusion(timestep_respacing="")  # default: 1000 steps, linear noise schedule
-    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
-    logger.info(f"DiT Parameters: {sum(p.numel() for p in model.parameters()):,}")
+    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device).eval()
+    requires_grad(vae, False)
+    trainable_params = model.module.inl_parameters() if args.inl else list(model.parameters())
+    logger.info(
+        f"DiT Parameters: {sum(p.numel() for p in model.parameters()):,} "
+        f"(trainable: {sum(p.numel() for p in trainable_params):,})"
+    )
 
-    # Setup optimizer (we used default Adam betas=(0.9, 0.999) and a constant learning rate of 1e-4 in our paper):
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0)
+    # Setup optimizer (1:1 LR 3e-4 shared across W(t) and temporary shortcuts D1, D2 in InL mode; default 1e-4 for DiT):
+    lr = args.lr if args.lr is not None else (3e-4 if args.inl else 1e-4)
+    grad_clip = 1.0 if args.inl else 0.0
+    opt = torch.optim.AdamW(trainable_params, lr=lr, betas=(0.9, 0.999), weight_decay=0)
 
     # Setup data:
     transform = transforms.Compose([
@@ -178,15 +226,49 @@ def main(args):
         pin_memory=True,
         drop_last=True
     )
+    if len(loader) == 0:
+        raise ValueError("DataLoader is empty; reduce --global-batch-size or check --data-path.")
     logger.info(f"Dataset contains {len(dataset):,} images ({args.data_path})")
 
     # Prepare models for training:
-    update_ema(ema, model.module, decay=0)  # Ensure EMA is initialized with synced weights
-    model.train()  # important! This enables embedding dropout for classifier-free guidance
-    ema.eval()  # EMA model should always be in eval mode
+    if not args.inl:
+        update_ema(ema, model.module, decay=0)  # Ensure EMA is initialized with synced weights
+        ema.eval()  # EMA model should always be in eval mode
+    model.train()  # important! Enables embedding dropout for DiT or two-pass training for InLDiT
+
+    def save_checkpoint(step):
+        if rank == 0:
+            if args.inl:
+                checkpoint = {
+                    "inl": model.module.inl_state_dict(include_shortcuts=True),
+                    "ema_inl": {k: v.detach().cpu() for k, v in ema_inl.items()},
+                    "step": step,
+                    "config": {
+                        "format_version": 1,
+                        "backbone_family": "DiT",
+                        "model": args.model,
+                        "image_size": args.image_size,
+                        "feature_block": model.module.feature_block,
+                        "shortcut_block": model.module.shortcut_block,
+                    },
+                }
+            else:
+                checkpoint = {
+                    "model": model.module.state_dict(),
+                    "ema": ema.state_dict(),
+                    "opt": opt.state_dict(),
+                    "args": vars(args),
+                }
+            checkpoint_path = f"{checkpoint_dir}/{step:07d}.pt"
+            tmp_path = f"{checkpoint_path}.tmp"
+            torch.save(checkpoint, tmp_path)
+            os.replace(tmp_path, checkpoint_path)
+            logger.info(f"Saved checkpoint to {checkpoint_path}")
+        dist.barrier()
 
     # Variables for monitoring/logging purposes:
     train_steps = 0
+    last_saved_step = 0
     log_steps = 0
     running_loss = 0
     start_time = time()
@@ -203,12 +285,22 @@ def main(args):
                 x = vae.encode(x).latent_dist.sample().mul_(0.18215)
             t = torch.randint(0, diffusion.num_timesteps, (x.shape[0],), device=device)
             model_kwargs = dict(y=y)
-            loss_dict = diffusion.training_losses(model, x, t, model_kwargs)
-            loss = loss_dict["loss"].mean()
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                loss_dict = diffusion.training_losses(model, x, t, model_kwargs)
+                loss = loss_dict["loss"].mean()
             opt.zero_grad()
             loss.backward()
+            if grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
             opt.step()
-            update_ema(ema, model.module)
+            if args.inl:
+                with torch.no_grad():
+                    d_eff = min(0.999, (1.0 + train_steps) / (10.0 + train_steps))
+                    for name, param in model.module.named_parameters():
+                        if param.requires_grad:
+                            ema_inl[name].lerp_(param.detach().float(), 1.0 - d_eff)
+            else:
+                update_ema(ema, model.module)
 
             # Log loss values:
             running_loss += loss.item()
@@ -231,17 +323,17 @@ def main(args):
 
             # Save DiT checkpoint:
             if train_steps % args.ckpt_every == 0 and train_steps > 0:
-                if rank == 0:
-                    checkpoint = {
-                        "model": model.module.state_dict(),
-                        "ema": ema.state_dict(),
-                        "opt": opt.state_dict(),
-                        "args": args
-                    }
-                    checkpoint_path = f"{checkpoint_dir}/{train_steps:07d}.pt"
-                    torch.save(checkpoint, checkpoint_path)
-                    logger.info(f"Saved checkpoint to {checkpoint_path}")
-                dist.barrier()
+                save_checkpoint(train_steps)
+                last_saved_step = train_steps
+            if max_train_steps > 0 and train_steps >= max_train_steps:
+                break
+        if max_train_steps > 0 and train_steps >= max_train_steps:
+            break
+
+    if args.inl and train_steps > last_saved_step:
+        save_checkpoint(train_steps)
+    if max_train_steps > 0 and train_steps < max_train_steps:
+        logger.warning(f"Stopped at step {train_steps} before reaching --max-train-steps={max_train_steps}.")
 
     model.eval()  # important! This disables randomized embedding dropout
     # do any sampling/FID calculation/etc. with ema (or model) in eval mode ...
@@ -265,5 +357,13 @@ if __name__ == "__main__":
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--ckpt-every", type=int, default=50_000)
+    parser.add_argument("--inl", action="store_true",
+                        help="Post-train InL (W(t) + temporary shortcuts D1, D2 at 1:1 LR) on frozen DiT.")
+    parser.add_argument("--pretrained-ckpt", type=str, default=None, help="Pretrained DiT backbone checkpoint.")
+    parser.add_argument("--feature-block", type=int, default=None, help="Deep feature block l (default: 22 for XL/2).")
+    parser.add_argument("--shortcut-block", type=int, default=None, help="First temporary shortcut block l1 (default: 16 for XL/2).")
+    parser.add_argument("--lr", type=float, default=None, help="Learning rate (default: 3e-4 for --inl, 1e-4 otherwise).")
+    parser.add_argument("--max-train-steps", type=int, default=None, help="Stop after N steps (default: 10000 for --inl).")
+    parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None, help="Use bf16 autocast (default: True for --inl).")
     args = parser.parse_args()
     main(args)

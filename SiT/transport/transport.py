@@ -236,9 +236,16 @@ class Sampler:
             diffusion = self.transport.path_sampler.compute_diffusion(x, t, form=diffusion_form, norm=diffusion_norm)
             return diffusion
         
-        sde_drift = \
-            lambda x, t, model, **kwargs: \
-                self.drift(x, t, model, **kwargs) + diffusion_fn(x, t) * self.score(x, t, model, **kwargs)
+        if self.transport.model_type == ModelType.VELOCITY:
+            def sde_drift(x, t, model, **kwargs):
+                v = model(x, t, **kwargs)
+                assert v.shape == x.shape, "Output shape from SDE drift must match input shape"
+                score = self.transport.path_sampler.get_score_from_velocity(v, x, t)
+                return v + diffusion_fn(x, t) * score
+        else:
+            sde_drift = \
+                lambda x, t, model, **kwargs: \
+                    self.drift(x, t, model, **kwargs) + diffusion_fn(x, t) * self.score(x, t, model, **kwargs)
     
         sde_diffusion = diffusion_fn
 

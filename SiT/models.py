@@ -8,6 +8,7 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
 import math
 from timm.models.vision_transformer import PatchEmbed, Attention, Mlp
@@ -263,6 +264,276 @@ class SiT(nn.Module):
         half_eps = uncond_eps + cfg_scale * (cond_eps - uncond_eps)
         eps = torch.cat([half_eps, half_eps], dim=0)
         return torch.cat([eps, rest], dim=1)
+
+
+def default_inl_alpha(model_name, mode="SDE", num_sampling_steps=250):
+    """Default inference scale alpha across SiT model sizes and ODE/SDE step counts."""
+    if model_name and (model_name.startswith("SiT-B/") or model_name.startswith("SiT-L/")):
+        return 1.00
+    if mode == "ODE" and num_sampling_steps <= 64:
+        return 1.00
+    return 0.85
+
+
+class InLSiT(nn.Module):
+    """Input Linear Layer (InL) on a frozen SiT backbone: time-modulated input linear layer W(t)
+    paired with two upper-half temporary linear shortcuts (D1, D2) during post-training.
+    """
+    def __init__(self, backbone, feature_block=None, shortcut_block=None, use_shortcuts=True):
+        super().__init__()
+        self.backbone = backbone
+        self.backbone.requires_grad_(False)
+        self.backbone.eval()
+
+        depth = len(self.backbone.blocks)
+        hidden_size = self.backbone.pos_embed.shape[-1]
+        self.feature_block = int(round(depth * 22.0 / 28.0)) if feature_block is None else int(feature_block)
+        self.shortcut_block = (
+            max(1, min(self.feature_block - 1, int(round(self.feature_block * 16.0 / 22.0))))
+            if shortcut_block is None else int(shortcut_block)
+        )
+        if not (1 <= self.shortcut_block < self.feature_block <= depth):
+            raise ValueError(
+                f"Require 1 <= shortcut_block ({self.shortcut_block}) < feature_block ({self.feature_block}) <= depth ({depth})"
+            )
+
+        # Input linear layer W(t) = diag(1 + s(t)) W diag(1 + g(t))
+        self.W = nn.Linear(hidden_size, hidden_size, bias=False)
+        nn.init.zeros_(self.W.weight)
+        self.w_tmod = nn.Sequential(
+            nn.Linear(hidden_size, 128),
+            nn.SiLU(),
+            nn.Linear(128, 2 * hidden_size),
+        )
+        nn.init.zeros_(self.w_tmod[2].weight)
+        nn.init.zeros_(self.w_tmod[2].bias)
+
+        # Upper-half temporary shortcuts (D1 at shortcut_block, D2 at feature_block), removed at inference
+        if use_shortcuts:
+            self.D1 = nn.Linear(hidden_size, hidden_size, bias=False)
+            self.D2 = nn.Linear(hidden_size, hidden_size, bias=False)
+            nn.init.zeros_(self.D1.weight)
+            nn.init.zeros_(self.D2.weight)
+        else:
+            self.D1 = None
+            self.D2 = None
+
+    @property
+    def in_channels(self):
+        return self.backbone.in_channels
+
+    @property
+    def out_channels(self):
+        return self.backbone.out_channels
+
+    def train(self, mode=True):
+        super().train(mode)
+        self.backbone.eval()
+        return self
+
+    def inl_modules(self):
+        mods = [("W", self.W), ("w_tmod", self.w_tmod)]
+        if self.D1 is not None:
+            mods.append(("D1", self.D1))
+        if self.D2 is not None:
+            mods.append(("D2", self.D2))
+        return mods
+
+    def inl_parameters(self):
+        return [p for _, m in self.inl_modules() for p in m.parameters()]
+
+    def inl_state_dict(self, include_shortcuts=True):
+        state = {}
+        for name, mod in self.inl_modules():
+            if not include_shortcuts and name in ("D1", "D2"):
+                continue
+            for k, v in mod.state_dict().items():
+                state[f"{name}.{k}"] = v.detach().cpu()
+        return state
+
+    @classmethod
+    def from_checkpoint(cls, backbone, ckpt_path, expected_model=None, expected_image_size=None, s_d=0.0):
+        """Wrap a frozen SiT backbone and load InL weights (omits temporary shortcuts D1, D2 when s_d == 0)."""
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        if not isinstance(ckpt, dict):
+            raise ValueError(f"Invalid InL checkpoint at {ckpt_path}: expected a dict.")
+        cfg = ckpt.get("config")
+        if not isinstance(cfg, dict) or type(cfg.get("format_version")) is not int or cfg.get("format_version") != 1:
+            raise ValueError(f"InL checkpoint {ckpt_path} is missing a valid v1 'config' header.")
+        if cfg.get("backbone_family") != "SiT":
+            raise ValueError(
+                f"Checkpoint backbone_family={cfg.get('backbone_family')!r} does not match 'SiT'."
+            )
+        if expected_model is not None and cfg.get("model") != expected_model:
+            raise ValueError(
+                f"Checkpoint model={cfg.get('model')!r} does not match expected {expected_model!r}."
+            )
+        ckpt_size = cfg.get("image_size")
+        if type(ckpt_size) is not int or ckpt_size <= 0:
+            raise ValueError(f"Checkpoint image_size={ckpt_size!r} must be a positive int.")
+        if expected_image_size is not None and ckpt_size != int(expected_image_size):
+            raise ValueError(
+                f"Checkpoint image_size={ckpt_size!r} does not match expected {expected_image_size}."
+            )
+        if cfg.get("path_type") != "Linear" or cfg.get("prediction") != "velocity":
+            raise ValueError(
+                f"Incompatible SiT transport config in {ckpt_path}: "
+                f"path_type={cfg.get('path_type')!r}, prediction={cfg.get('prediction')!r} "
+                f"(expected 'Linear' and 'velocity')."
+            )
+        feature_block = cfg.get("feature_block")
+        shortcut_block = cfg.get("shortcut_block")
+        if type(feature_block) is not int or type(shortcut_block) is not int:
+            raise ValueError(
+                f"Checkpoint must define integer feature_block and shortcut_block, got {feature_block!r}, {shortcut_block!r}."
+            )
+        keep_shortcuts = float(s_d) != 0.0
+        wrapper = cls(
+            backbone,
+            feature_block=feature_block,
+            shortcut_block=shortcut_block,
+            use_shortcuts=keep_shortcuts,
+        )
+        state = ckpt.get("ema_inl")
+        if state is None:
+            state = ckpt.get("inl")
+        if not isinstance(state, dict):
+            raise ValueError(f"InL checkpoint {ckpt_path} is missing 'ema_inl'/'inl' weights.")
+        bad_backbone = [k for k in state if k.startswith("backbone.")]
+        if bad_backbone:
+            raise ValueError(f"InL checkpoint must not contain backbone weights: {bad_backbone[:5]}")
+        if not keep_shortcuts:
+            state = {k: v for k, v in state.items() if k not in ("D1.weight", "D2.weight")}
+        expected_keys = set(wrapper.inl_state_dict(include_shortcuts=keep_shortcuts).keys())
+        missing = sorted(expected_keys - set(state.keys()))
+        unexpected = sorted(set(state.keys()) - expected_keys)
+        if missing or unexpected:
+            raise ValueError(
+                f"InL checkpoint key mismatch: missing={missing}, unexpected={unexpected}"
+            )
+        for name, mod in wrapper.inl_modules():
+            prefix = f"{name}."
+            sub_state = {k[len(prefix):]: v for k, v in state.items() if k.startswith(prefix)}
+            mod.load_state_dict(sub_state, strict=True)
+        return wrapper
+
+    @torch.no_grad()
+    def fold_weight(self, t_scalar, alpha=1.0):
+        """Fold (g(t_k), s(t_k)) and scale alpha offline into W_k = alpha * diag(1 + s(t_k)) W diag(1 + g(t_k))."""
+        device = self.W.weight.device
+        w_dtype = self.W.weight.dtype
+        mlp_dtype = self.backbone.t_embedder.mlp[0].weight.dtype
+        t_tensor = torch.as_tensor(t_scalar, device=device, dtype=mlp_dtype).reshape(1)
+        t_emb = self.backbone.t_embedder(t_tensor).to(w_dtype)
+        g_in, s_out = self.w_tmod(F.silu(t_emb)).chunk(2, dim=-1)
+        w_k = (1.0 + s_out.squeeze(0)).unsqueeze(1) * self.W.weight * (1.0 + g_in.squeeze(0)).unsqueeze(0)
+        return w_k if float(alpha) == 1.0 else (float(alpha) * w_k)
+
+    @torch.no_grad()
+    def fold_schedule(self, timesteps, alpha=1.0):
+        """Precompute folded d x d matrices {W_k} offline across a fixed sampling schedule {t_k}."""
+        return {
+            round(float(t_k.item() if torch.is_tensor(t_k) else t_k), 8): self.fold_weight(t_k, alpha=alpha)
+            for t_k in timesteps
+        }
+
+    def project(self, h_bar, t_emb, alpha=1.0):
+        g_in, s_out = self.w_tmod(F.silu(t_emb)).chunk(2, dim=-1)
+        out = (1.0 + s_out.unsqueeze(1)) * self.W((1.0 + g_in.unsqueeze(1)) * h_bar)
+        return out if alpha == 1.0 else (alpha * out)
+
+    def forward_step(self, x, t, y, h_bar=None, alpha=1.0, s_d=0.0, stop_at_feature=False, folded_w=None):
+        b = self.backbone
+        x = b.x_embedder(x) + b.pos_embed
+        t_emb = b.t_embedder(t)
+        if h_bar is not None and (folded_w is not None or alpha != 0.0):
+            if folded_w is not None:
+                x = x + F.linear(h_bar, folded_w.to(dtype=h_bar.dtype))
+            else:
+                x = x + self.project(h_bar, t_emb, alpha=alpha)
+        c = t_emb + b.y_embedder(y, False)
+        h_bar_next = None
+        for i, block in enumerate(b.blocks):
+            x = block(x, c)
+            if h_bar is not None and s_d != 0.0 and self.D1 is not None and (i + 1) == self.shortcut_block:
+                x = x + s_d * self.D1(h_bar)
+            if (i + 1) == self.feature_block:
+                h_bar_next = F.layer_norm(x, (x.shape[-1],), eps=1e-6)
+                if stop_at_feature:
+                    return h_bar_next
+                if h_bar is not None and s_d != 0.0 and self.D2 is not None:
+                    x = x + s_d * self.D2(h_bar)
+        x = b.unpatchify(b.final_layer(x, c))
+        if b.learn_sigma:
+            x, _ = x.chunk(2, dim=1)
+        return x, h_bar_next
+
+    def forward(self, x, t, y):
+        if not self.training:
+            return self.forward_step(x, t, y, h_bar=None, s_d=0.0, stop_at_feature=False)[0]
+        with torch.no_grad():
+            if x.is_cuda and torch.is_autocast_enabled():
+                amp_dtype = (
+                    torch.get_autocast_dtype("cuda")
+                    if hasattr(torch, "get_autocast_dtype")
+                    else torch.get_autocast_gpu_dtype()
+                )
+                with torch.amp.autocast("cuda", enabled=True, dtype=amp_dtype, cache_enabled=False):
+                    h_bar = self.forward_step(x, t, y, h_bar=None, s_d=0.0, stop_at_feature=True)
+            else:
+                h_bar = self.forward_step(x, t, y, h_bar=None, s_d=0.0, stop_at_feature=True)
+        out, _ = self.forward_step(x, t, y, h_bar=h_bar, alpha=1.0, s_d=1.0, stop_at_feature=False)
+        return out
+
+
+class InLSampler:
+    """Guidance-free sampler reusing cached previous-step normalized deep features through W(t).
+    Folds (g(t_k), s(t_k)) offline into W_k across fixed sampling schedules (N steps = N NFE).
+    """
+    def __init__(self, model, alpha=0.85, s_d=0.0, use_bf16=False, timesteps=None, folded_weights=None):
+        self.model = model
+        self.alpha = float(alpha)
+        self.s_d = float(s_d)
+        self.use_bf16 = bool(use_bf16)
+        self.h_bar = None
+        if folded_weights is not None:
+            self.folded_weights = folded_weights
+        elif timesteps is not None and self.alpha != 0.0:
+            self.folded_weights = self.model.fold_schedule(timesteps, alpha=self.alpha)
+        else:
+            self.folded_weights = {}
+
+    def reset(self):
+        self.h_bar = None
+
+    def _get_folded_weight(self, t):
+        if self.alpha == 0.0:
+            return None
+        t0 = t.reshape(-1)[0]
+        if t.numel() > 1 and not bool(torch.all(t == t0)):
+            return None
+        key = round(float(t0.item()), 8)
+        w_k = self.folded_weights.get(key)
+        if w_k is None:
+            w_k = self.model.fold_weight(t0, alpha=self.alpha)
+            self.folded_weights[key] = w_k
+        return w_k
+
+    @torch.no_grad()
+    def __call__(self, x, t, y):
+        folded_w = None if self.h_bar is None else self._get_folded_weight(t)
+        if self.use_bf16 and x.is_cuda:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out, self.h_bar = self.model.forward_step(
+                    x, t, y, h_bar=self.h_bar, alpha=self.alpha,
+                    s_d=self.s_d, stop_at_feature=False, folded_w=folded_w,
+                )
+            return out.float()
+        out, self.h_bar = self.model.forward_step(
+            x, t, y, h_bar=self.h_bar, alpha=self.alpha,
+            s_d=self.s_d, stop_at_feature=False, folded_w=folded_w,
+        )
+        return out
 
 
 #################################################################################

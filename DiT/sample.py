@@ -14,7 +14,7 @@ from torchvision.utils import save_image
 from diffusion import create_diffusion
 from diffusers.models import AutoencoderKL
 from download import find_model
-from models import DiT_models
+from models import DiT_models, InLDiT, InLSampler, default_inl_alpha
 import argparse
 
 
@@ -30,6 +30,8 @@ def main(args):
         assert args.num_classes == 1000
 
     # Load model:
+    if args.num_sampling_steps < 2:
+        raise ValueError("DiT sampling requires --num-sampling-steps >= 2.")
     latent_size = args.image_size // 8
     model = DiT_models[args.model](
         input_size=latent_size,
@@ -39,9 +41,18 @@ def main(args):
     ckpt_path = args.ckpt or f"DiT-XL-2-{args.image_size}x{args.image_size}.pt"
     state_dict = find_model(ckpt_path)
     model.load_state_dict(state_dict)
+    inl_alpha = default_inl_alpha(args.model) if args.inl_alpha is None else args.inl_alpha
+    if args.inl_ckpt is not None:
+        model = InLDiT.from_checkpoint(
+            model, args.inl_ckpt,
+            expected_model=args.model, expected_image_size=args.image_size, s_d=args.inl_s_d,
+        ).to(device)
     model.eval()  # important!
     diffusion = create_diffusion(str(args.num_sampling_steps))
-    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
+    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device).eval()
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(args.seed)
 
     # Labels to condition the model with (feel free to change):
     class_labels = [207, 360, 387, 974, 88, 979, 417, 279]
@@ -51,17 +62,26 @@ def main(args):
     z = torch.randn(n, 4, latent_size, latent_size, device=device)
     y = torch.tensor(class_labels, device=device)
 
-    # Setup classifier-free guidance:
-    z = torch.cat([z, z], 0)
-    y_null = torch.tensor([1000] * n, device=device)
-    y = torch.cat([y, y_null], 0)
-    model_kwargs = dict(y=y, cfg_scale=args.cfg_scale)
-
     # Sample images:
-    samples = diffusion.p_sample_loop(
-        model.forward_with_cfg, z.shape, z, clip_denoised=False, model_kwargs=model_kwargs, progress=True, device=device
-    )
-    samples, _ = samples.chunk(2, dim=0)  # Remove null class samples
+    loop_fn = diffusion.ddim_sample_loop if args.sampler == "ddim" else diffusion.p_sample_loop
+    if args.inl_ckpt is not None:
+        model_kwargs = dict(y=y)
+        schedule = list(range(diffusion.num_timesteps))[::-1]
+        sample_fn = InLSampler(
+            model, alpha=inl_alpha, s_d=args.inl_s_d, use_bf16=args.bf16, timesteps=schedule,
+        )
+        samples = loop_fn(
+            sample_fn, z.shape, z, clip_denoised=False, model_kwargs=model_kwargs, progress=True, device=device
+        )
+    else:
+        z = torch.cat([z, z], 0)
+        y_null = torch.tensor([1000] * n, device=device)
+        y = torch.cat([y, y_null], 0)
+        model_kwargs = dict(y=y, cfg_scale=args.cfg_scale)
+        samples = loop_fn(
+            model.forward_with_cfg, z.shape, z, clip_denoised=False, model_kwargs=model_kwargs, progress=True, device=device
+        )
+        samples, _ = samples.chunk(2, dim=0)  # Remove null class samples
     samples = vae.decode(samples / 0.18215).sample
 
     # Save and display images:
@@ -79,5 +99,13 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--ckpt", type=str, default=None,
                         help="Optional path to a DiT checkpoint (default: auto-download a pre-trained DiT-XL/2 model).")
+    parser.add_argument("--inl-ckpt", type=str, default=None,
+                        help="Path to an InL checkpoint (loads W(t) onto frozen backbone; omits temporary shortcuts).")
+    parser.add_argument("--inl-alpha", type=float, default=None,
+                        help="InL inference scale alpha (default: 0.85 on XL/2, 1.00 on B/2 and L/2).")
+    parser.add_argument("--inl-s-d", type=float, default=0.0,
+                        help="Temporary shortcut scale s_D at inference (default: 0.0, omitted).")
+    parser.add_argument("--sampler", type=str, choices=["ddpm", "ddim"], default="ddpm", help="Sampling algorithm.")
+    parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=False, help="Run InL forward in bfloat16.")
     args = parser.parse_args()
     main(args)

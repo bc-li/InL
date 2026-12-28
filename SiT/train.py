@@ -24,12 +24,11 @@ import argparse
 import logging
 import os
 
-from models import SiT_models
-from download import find_model
+from models import SiT_models, InLSiT
+from download import find_model, load_checkpoint
 from transport import create_transport, Sampler
 from diffusers.models import AutoencoderKL
 from train_utils import parse_transport_args
-import wandb_utils
 
 
 #################################################################################
@@ -112,10 +111,45 @@ def main(args):
     Trains a new SiT model.
     """
     assert torch.cuda.is_available(), "Training currently requires at least one GPU."
+    if args.global_batch_size <= 0 or args.epochs <= 0 or args.log_every <= 0 or args.ckpt_every <= 0:
+        raise ValueError("--global-batch-size, --epochs, --log-every, and --ckpt-every must be positive integers.")
+    if not args.inl and args.sample_every <= 0:
+        raise ValueError("--sample-every must be a positive integer.")
+    max_train_steps = args.max_train_steps if args.max_train_steps is not None else (10_000 if args.inl else 0)
+    if args.inl:
+        if args.ckpt is not None:
+            raise ValueError("--ckpt resume is not supported with --inl; use --pretrained-ckpt for the frozen backbone.")
+        if args.path_type != "Linear" or args.prediction != "velocity":
+            raise ValueError("InL on SiT requires --path-type Linear --prediction velocity.")
+        if max_train_steps <= 0:
+            raise ValueError("--max-train-steps must be > 0 for --inl.")
+    elif max_train_steps < 0:
+        raise ValueError("--max-train-steps must be >= 0.")
+
+    resume_ckpt = None
+    resumed_train_steps = 0
+    if not args.inl and args.ckpt is not None:
+        resume_ckpt = load_checkpoint(args.ckpt)
+        saved_args = resume_ckpt.get("args")
+        if saved_args is not None:
+            saved_dict = vars(saved_args) if not isinstance(saved_args, dict) else saved_args
+            for k in ("model", "image_size", "num_classes", "path_type", "prediction", "loss_weight", "train_eps", "sample_eps"):
+                if k in saved_dict:
+                    setattr(args, k, saved_dict[k])
+        if "train_steps" in resume_ckpt:
+            resumed_train_steps = int(resume_ckpt["train_steps"])
+        else:
+            opt_states = resume_ckpt.get("opt", {}).get("state", {})
+            step_vals = [
+                int(st["step"].item()) if torch.is_tensor(st["step"]) else int(st["step"])
+                for st in opt_states.values() if isinstance(st, dict) and "step" in st
+            ]
+            resumed_train_steps = max(step_vals) if step_vals else 0
 
     # Setup DDP:
     dist.init_process_group("nccl")
-    assert args.global_batch_size % dist.get_world_size() == 0, f"Batch size must be divisible by world size."
+    if args.global_batch_size % dist.get_world_size() != 0:
+        raise ValueError("Batch size must be divisible by world size.")
     rank = dist.get_rank()
     device = rank % torch.cuda.device_count()
     seed = args.global_seed * dist.get_world_size() + rank
@@ -129,17 +163,25 @@ def main(args):
         os.makedirs(args.results_dir, exist_ok=True)  # Make results folder (holds all experiment subfolders)
         experiment_index = len(glob(f"{args.results_dir}/*"))
         model_string_name = args.model.replace("/", "-")  # e.g., SiT-XL/2 --> SiT-XL-2 (for naming folders)
-        experiment_name = f"{experiment_index:03d}-{model_string_name}-" \
-                        f"{args.path_type}-{args.prediction}-{args.loss_weight}"
-        experiment_dir = f"{args.results_dir}/{experiment_name}"  # Create an experiment folder
+        suffix = "-InL" if args.inl else ""
+        while True:
+            experiment_name = f"{experiment_index:03d}-{model_string_name}{suffix}-" \
+                            f"{args.path_type}-{args.prediction}-{args.loss_weight}"
+            experiment_dir = f"{args.results_dir}/{experiment_name}"
+            try:
+                os.makedirs(experiment_dir, exist_ok=False)
+                break
+            except FileExistsError:
+                experiment_index += 1
         checkpoint_dir = f"{experiment_dir}/checkpoints"  # Stores saved model checkpoints
         os.makedirs(checkpoint_dir, exist_ok=True)
         logger = create_logger(experiment_dir)
         logger.info(f"Experiment directory created at {experiment_dir}")
 
-        entity = os.environ["ENTITY"]
-        project = os.environ["PROJECT"]
         if args.wandb:
+            import wandb_utils
+            entity = os.environ["ENTITY"]
+            project = os.environ["PROJECT"]
             wandb_utils.initialize(args, entity, experiment_name, project)
     else:
         logger = create_logger(None)
@@ -147,38 +189,77 @@ def main(args):
     # Create model:
     assert args.image_size % 8 == 0, "Image size must be divisible by 8 (for the VAE encoder)."
     latent_size = args.image_size // 8
-    model = SiT_models[args.model](
-        input_size=latent_size,
-        num_classes=args.num_classes
-    )
+    use_bf16 = args.bf16 if args.bf16 is not None else bool(args.inl)
+    if use_bf16 and not torch.cuda.is_bf16_supported():
+        raise RuntimeError("bfloat16 requested on unsupported GPU; pass --no-bf16.")
+    if args.inl:
+        ckpt_path = args.pretrained_ckpt or f"SiT-XL-2-{args.image_size}x{args.image_size}.pt"
+        if args.pretrained_ckpt is None:
+            assert args.model == "SiT-XL/2" and args.image_size == 256 and args.num_classes == 1000
+        if rank == 0:
+            state_dict = find_model(ckpt_path)
+        dist.barrier()
+        if rank != 0:
+            state_dict = find_model(ckpt_path)
+        patch_size = int(args.model.split("/")[-1])
+        learn_sigma = state_dict["final_layer.linear.weight"].shape[0] == 2 * 4 * (patch_size ** 2)
+        backbone = SiT_models[args.model](
+            input_size=latent_size,
+            num_classes=args.num_classes,
+            learn_sigma=learn_sigma,
+        )
+        backbone.load_state_dict(state_dict, strict=True)
+        model = InLSiT(
+            backbone,
+            feature_block=args.feature_block,
+            shortcut_block=args.shortcut_block,
+            use_shortcuts=True,
+        )
+        ema = None
+    else:
+        model = SiT_models[args.model](
+            input_size=latent_size,
+            num_classes=args.num_classes
+        )
+        # Note that parameter initialization is done within the SiT constructor
+        ema = deepcopy(model).to(device)  # Create an EMA of the model for use after training
 
-    # Note that parameter initialization is done within the SiT constructor
-    ema = deepcopy(model).to(device)  # Create an EMA of the model for use after training
+    resume_opt_state = None
+    if resume_ckpt is not None:
+        model.load_state_dict(resume_ckpt["model"])
+        ema.load_state_dict(resume_ckpt["ema"])
+        resume_opt_state = resume_ckpt["opt"]
 
-    if args.ckpt is not None:
-        ckpt_path = args.ckpt
-        state_dict = find_model(ckpt_path)
-        model.load_state_dict(state_dict["model"])
-        ema.load_state_dict(state_dict["ema"])
-        opt.load_state_dict(state_dict["opt"])
-        args = state_dict["args"]
+    if ema is not None:
+        requires_grad(ema, False)
 
-    requires_grad(ema, False)
-    
     model = DDP(model.to(device), device_ids=[device])
+    ema_inl = (
+        {k: p.detach().float().clone() for k, p in model.module.named_parameters() if p.requires_grad}
+        if args.inl else None
+    )
     transport = create_transport(
         args.path_type,
         args.prediction,
         args.loss_weight,
         args.train_eps,
         args.sample_eps
-    )  # default: velocity; 
+    )  # default: velocity;
     transport_sampler = Sampler(transport)
-    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
-    logger.info(f"SiT Parameters: {sum(p.numel() for p in model.parameters()):,}")
+    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device).eval()
+    requires_grad(vae, False)
+    trainable_params = model.module.inl_parameters() if args.inl else list(model.parameters())
+    logger.info(
+        f"SiT Parameters: {sum(p.numel() for p in model.parameters()):,} "
+        f"(trainable: {sum(p.numel() for p in trainable_params):,})"
+    )
 
-    # Setup optimizer (we used default Adam betas=(0.9, 0.999) and a constant learning rate of 1e-4 in our paper):
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0)
+    # Setup optimizer (1:1 LR 3e-4 shared across W(t) and temporary shortcuts D1, D2 in InL mode; default 1e-4 for SiT):
+    lr = args.lr if args.lr is not None else (3e-4 if args.inl else 1e-4)
+    grad_clip = 1.0 if args.inl else 0.0
+    opt = torch.optim.AdamW(trainable_params, lr=lr, betas=(0.9, 0.999), weight_decay=0)
+    if resume_opt_state is not None:
+        opt.load_state_dict(resume_opt_state)
 
     # Setup data:
     transform = transforms.Compose([
@@ -204,39 +285,80 @@ def main(args):
         pin_memory=True,
         drop_last=True
     )
+    if len(loader) == 0:
+        raise ValueError("DataLoader is empty; reduce --global-batch-size or check --data-path.")
     logger.info(f"Dataset contains {len(dataset):,} images ({args.data_path})")
 
     # Prepare models for training:
-    update_ema(ema, model.module, decay=0)  # Ensure EMA is initialized with synced weights
-    model.train()  # important! This enables embedding dropout for classifier-free guidance
-    ema.eval()  # EMA model should always be in eval mode
+    if not args.inl:
+        if resume_opt_state is None:
+            update_ema(ema, model.module, decay=0)  # Ensure EMA is initialized with synced weights
+        ema.eval()  # EMA model should always be in eval mode
+    model.train()  # important! Enables embedding dropout for SiT or two-pass training for InLSiT
+
+    def save_checkpoint(step):
+        if rank == 0:
+            if args.inl:
+                checkpoint = {
+                    "inl": model.module.inl_state_dict(include_shortcuts=True),
+                    "ema_inl": {k: v.detach().cpu() for k, v in ema_inl.items()},
+                    "step": step,
+                    "config": {
+                        "format_version": 1,
+                        "backbone_family": "SiT",
+                        "model": args.model,
+                        "image_size": args.image_size,
+                        "feature_block": model.module.feature_block,
+                        "shortcut_block": model.module.shortcut_block,
+                        "path_type": args.path_type,
+                        "prediction": args.prediction,
+                    },
+                }
+            else:
+                checkpoint = {
+                    "model": model.module.state_dict(),
+                    "ema": ema.state_dict(),
+                    "opt": opt.state_dict(),
+                    "args": vars(args),
+                    "train_steps": step,
+                }
+            checkpoint_path = f"{checkpoint_dir}/{step:07d}.pt"
+            tmp_path = f"{checkpoint_path}.tmp"
+            torch.save(checkpoint, tmp_path)
+            os.replace(tmp_path, checkpoint_path)
+            logger.info(f"Saved checkpoint to {checkpoint_path}")
+        dist.barrier()
 
     # Variables for monitoring/logging purposes:
-    train_steps = 0
+    train_steps = resumed_train_steps
+    last_saved_step = resumed_train_steps
     log_steps = 0
     running_loss = 0
     start_time = time()
 
-    # Labels to condition the model with (feel free to change):
-    ys = torch.randint(1000, size=(local_batch_size,), device=device)
-    use_cfg = args.cfg_scale > 1.0
-    # Create sampling noise:
-    n = ys.size(0)
-    zs = torch.randn(n, 4, latent_size, latent_size, device=device)
+    if not args.inl:
+        # Labels to condition the model with (feel free to change):
+        ys = torch.randint(1000, size=(local_batch_size,), device=device)
+        use_cfg = args.cfg_scale > 1.0
+        # Create sampling noise:
+        n = ys.size(0)
+        zs = torch.randn(n, 4, latent_size, latent_size, device=device)
 
-    # Setup classifier-free guidance:
-    if use_cfg:
-        zs = torch.cat([zs, zs], 0)
-        y_null = torch.tensor([1000] * n, device=device)
-        ys = torch.cat([ys, y_null], 0)
-        sample_model_kwargs = dict(y=ys, cfg_scale=args.cfg_scale)
-        model_fn = ema.forward_with_cfg
-    else:
-        sample_model_kwargs = dict(y=ys)
-        model_fn = ema.forward
+        # Setup classifier-free guidance:
+        if use_cfg:
+            zs = torch.cat([zs, zs], 0)
+            y_null = torch.tensor([1000] * n, device=device)
+            ys = torch.cat([ys, y_null], 0)
+            sample_model_kwargs = dict(y=ys, cfg_scale=args.cfg_scale)
+            model_fn = ema.forward_with_cfg
+        else:
+            sample_model_kwargs = dict(y=ys)
+            model_fn = ema.forward
 
     logger.info(f"Training for {args.epochs} epochs...")
     for epoch in range(args.epochs):
+        if max_train_steps > 0 and train_steps >= max_train_steps:
+            break
         sampler.set_epoch(epoch)
         logger.info(f"Beginning epoch {epoch}...")
         for x, y in loader:
@@ -246,12 +368,22 @@ def main(args):
                 # Map input images to latent space + normalize latents:
                 x = vae.encode(x).latent_dist.sample().mul_(0.18215)
             model_kwargs = dict(y=y)
-            loss_dict = transport.training_losses(model, x, model_kwargs)
-            loss = loss_dict["loss"].mean()
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                loss_dict = transport.training_losses(model, x, model_kwargs)
+                loss = loss_dict["loss"].mean()
             opt.zero_grad()
             loss.backward()
+            if grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
             opt.step()
-            update_ema(ema, model.module)
+            if args.inl:
+                with torch.no_grad():
+                    d_eff = min(0.999, (1.0 + train_steps) / (10.0 + train_steps))
+                    for name, param in model.module.named_parameters():
+                        if param.requires_grad:
+                            ema_inl[name].lerp_(param.detach().float(), 1.0 - d_eff)
+            else:
+                update_ema(ema, model.module)
 
             # Log loss values:
             running_loss += loss.item()
@@ -267,7 +399,7 @@ def main(args):
                 dist.all_reduce(avg_loss, op=dist.ReduceOp.SUM)
                 avg_loss = avg_loss.item() / dist.get_world_size()
                 logger.info(f"(step={train_steps:07d}) Train Loss: {avg_loss:.4f}, Train Steps/Sec: {steps_per_sec:.2f}")
-                if args.wandb:
+                if args.wandb and rank == 0:
                     wandb_utils.log(
                         { "train loss": avg_loss, "train steps/sec": steps_per_sec },
                         step=train_steps
@@ -279,19 +411,12 @@ def main(args):
 
             # Save SiT checkpoint:
             if train_steps % args.ckpt_every == 0 and train_steps > 0:
-                if rank == 0:
-                    checkpoint = {
-                        "model": model.module.state_dict(),
-                        "ema": ema.state_dict(),
-                        "opt": opt.state_dict(),
-                        "args": args
-                    }
-                    checkpoint_path = f"{checkpoint_dir}/{train_steps:07d}.pt"
-                    torch.save(checkpoint, checkpoint_path)
-                    logger.info(f"Saved checkpoint to {checkpoint_path}")
-                dist.barrier()
-            
-            if train_steps % args.sample_every == 0 and train_steps > 0:
+                save_checkpoint(train_steps)
+                last_saved_step = train_steps
+            if max_train_steps > 0 and train_steps >= max_train_steps:
+                break
+
+            if not args.inl and train_steps % args.sample_every == 0 and train_steps > 0:
                 logger.info("Generating EMA samples...")
                 with torch.no_grad():
                     sample_fn = transport_sampler.sample_ode() # default to ode sampling
@@ -304,9 +429,16 @@ def main(args):
                     out_samples = torch.zeros((args.global_batch_size, 3, args.image_size, args.image_size), device=device)
                     dist.all_gather_into_tensor(out_samples, samples)
 
-                if args.wandb:
+                if args.wandb and rank == 0:
                     wandb_utils.log_image(out_samples, train_steps)
                 logging.info("Generating EMA samples done.")
+        if max_train_steps > 0 and train_steps >= max_train_steps:
+            break
+
+    if args.inl and train_steps > last_saved_step:
+        save_checkpoint(train_steps)
+    if max_train_steps > 0 and train_steps < max_train_steps:
+        logger.warning(f"Stopped at step {train_steps} before reaching --max-train-steps={max_train_steps}.")
 
     model.eval()  # important! This disables randomized embedding dropout
     # do any sampling/FID calculation/etc. with ema (or model) in eval mode ...
@@ -335,6 +467,16 @@ if __name__ == "__main__":
     parser.add_argument("--wandb", action="store_true")
     parser.add_argument("--ckpt", type=str, default=None,
                         help="Optional path to a custom SiT checkpoint")
+    parser.add_argument("--inl", action="store_true",
+                        help="Post-train InL (W(t) + temporary shortcuts D1, D2 at 1:1 LR) on frozen SiT.")
+    parser.add_argument("--pretrained-ckpt", type=str, default=None, help="Pretrained SiT backbone checkpoint.")
+    parser.add_argument("--feature-block", type=int, default=None,
+                        help="Deep feature block l (default: 9 for B/2, 19 for L/2, 22 for XL/2).")
+    parser.add_argument("--shortcut-block", type=int, default=None,
+                        help="First temporary shortcut block l1 (default: 7 for B/2, 14 for L/2, 16 for XL/2).")
+    parser.add_argument("--lr", type=float, default=None, help="Learning rate (default: 3e-4 for --inl, 1e-4 otherwise).")
+    parser.add_argument("--max-train-steps", type=int, default=None, help="Stop after N steps (default: 10000 for --inl).")
+    parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None, help="Use bf16 autocast (default: True for --inl).")
 
     parse_transport_args(parser)
     args = parser.parse_args()
