@@ -3,7 +3,7 @@
 **[Bocheng Li](mailto:bcli@mail.ustc.edu.cn)**<sup>1,2</sup>, **[Linli Xu](mailto:linlixu@ustc.edu.cn)**<sup>1,2,*</sup>  
 <sup>1</sup>University of Science and Technology of China &emsp; <sup>2</sup>State Key Laboratory of Cognitive Intelligence
 
-[[Paper](https://bc-li.github.io/InL/)] &nbsp; [[Project Page](https://bc-li.github.io/InL/)] &nbsp; [[BibTeX](#bibtex)]
+[[Paper](https://arxiv.org/abs/2612.44509)] &nbsp; [[Project Page](https://bc-li.github.io/InL/)] &nbsp; [[BibTeX](#bibtex)]
 
 Official PyTorch implementation of **Input Linear Layer (InL)**.
 
@@ -176,7 +176,7 @@ This repository builds directly upon the official open-source implementations of
 @article{li2026inl,
   title   = {Eliminating Classifier-Free Guidance in Diffusion Transformers with One Linear Layer},
   author  = {Li, Bocheng and Xu, Linli},
-  journal = {arXiv preprint},
+  journal = {arXiv preprint arXiv:2612.44509},
   year    = {2026}
 }
 ```
