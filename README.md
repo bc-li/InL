@@ -3,7 +3,7 @@
 **[Bocheng Li](mailto:bcli@mail.ustc.edu.cn)**<sup>1,2</sup>, **[Linli Xu](mailto:linlixu@ustc.edu.cn)**<sup>1,2,*</sup>  
 <sup>1</sup>University of Science and Technology of China &emsp; <sup>2</sup>State Key Laboratory of Cognitive Intelligence
 
-[[Paper](https://arxiv.org/abs/2612.44509)] &nbsp; [[Project Page](https://bc-li.github.io/InL/)] &nbsp; [[BibTeX](#bibtex)]
+[[Paper](https://arxiv.org/abs/2612.44509)] &nbsp; [[Project Page](https://bc-li.github.io/InL/)] &nbsp; [[Checkpoints](https://huggingface.co/amezzz/InL)] &nbsp; [[BibTeX](#bibtex)]
 
 Official PyTorch implementation of **Input Linear Layer (InL)**.
 
@@ -127,7 +127,7 @@ LATENTS_DIR=/path/to/cc12m_latents NGPUS=4 bash scripts/train_flux2.sh
 
 ## Sampling
 
-Generate qualitative image grids on a single GPU without guidance:
+Generate qualitative image grids on a single GPU without guidance (pretrained inference-only InL checkpoints for all six backbones are available on [Hugging Face](https://huggingface.co/amezzz/InL)):
 
 ```bash
 # DiT-XL/2 (saves DiT/sample.png)
